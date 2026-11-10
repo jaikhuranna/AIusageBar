@@ -15,7 +15,7 @@ class SessionChartTest {
         Member(number, provider, null, Effective(left, reset, false), Effective(50, m(3000), false))
 
     private fun sample(minutes: Long, vararg accounts: Triple<String, Double, Instant?>) = SessionSample(
-        m(minutes), accounts.sumOf { it.second },
+        m(minutes), accounts.map { it.second }.average(),
         accounts.associate { it.first to it.second },
         accounts.mapNotNull { a -> a.third?.let { a.first to it } }.toMap(),
     )
@@ -93,14 +93,14 @@ class SessionChartTest {
         assertPoints(listOf(now to 0.725f, m(30) to 0.725f, m(30) to 0.95f, m(240) to 0.95f, m(240) to 1f, chart.to to 1f), chart.projection)
     }
 
-    @Test fun olderSamplesOfSeveralAccountsUseThePooledSum() {
-        val history = listOf(SessionSample(m(-300), 120.0), SessionSample(m(-240), 100.0), sample(-60, Triple("claude", 50.0, null), Triple("claude2", 40.0, null)))
+    @Test fun samplesWithoutEveryAccountUseThePooledShare() {
+        val history = listOf(SessionSample(m(-300), 60.0), SessionSample(m(-240), 50.0), sample(-60, Triple("claude", 50.0, null), Triple("claude2", 40.0, null)))
         val chart = SessionChart.of(listOf(member(1, "claude", 45, null), member(2, "claude2", 40, null)), history, now)
         assertPoints(listOf(m(-300) to 0.6f, m(-240) to 0.5f, m(-60) to 0.45f, now to 0.425f), chart.line)
     }
 
-    @Test fun aJumpInThePooledSumOfSeveralCantSayWhose() {
-        val history = listOf(SessionSample(m(-300), 40.0), SessionSample(m(-240), 140.0))
+    @Test fun aJumpInThePooledShareOfSeveralCantSayWhose() {
+        val history = listOf(SessionSample(m(-300), 20.0), SessionSample(m(-240), 70.0))
         val chart = SessionChart.of(listOf(member(1, "claude", 70, null), member(2, "claude2", 70, null)), history, now)
         assertEquals(listOf(ResetMark(m(-240), SessionChart.UNKNOWN, false, 0.5f)), chart.resets)
     }

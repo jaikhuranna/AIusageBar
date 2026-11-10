@@ -53,7 +53,7 @@ func wireOf(s snapshot) wireSnapshot {
 		provider = "claude"
 	}
 	return wireSnapshot{
-		Provider: provider, SourceError: s.sourceError, Account: s.account, CostAvailable: provider == "claude",
+		Provider: provider, SourceError: s.sourceError, Account: s.account, AccountID: s.id, CostAvailable: provider == "claude",
 		CacheFetchedAt: fetched,
 		Schema:         schemaVersion,
 		FiveHour:       toWire(s.fiveHour),
@@ -113,12 +113,13 @@ func newMux(token string, m *monitor) *http.ServeMux {
 		switch {
 		case provider == "codex":
 			m.pollCodex()
-		case provider == "claude":
-			m.freshen()
-		default:
+		case m.hub != nil:
 			m.pollHub()
+		default:
+			m.freshen()
 		}
 		snap, etag := m.latestFor(provider)
+		w.Header().Set("Deprecation", "true") // superseded by /v2/usage
 		w.Header().Set("ETag", etag)
 		w.Header().Set("Cache-Control", "no-cache")
 		if matchesETag(r.Header.Get("If-None-Match"), etag) {
@@ -140,7 +141,8 @@ func newMux(token string, m *monitor) *http.ServeMux {
 		usage(w, r)
 	})
 
-	mux.HandleFunc("/pool", poolHandler(token, m))
+	mux.HandleFunc("/v2/usage", usageV2(token, m))
+	mux.HandleFunc("/v2/events", eventsV2(token, m))
 
 	mux.HandleFunc("/events", func(w http.ResponseWriter, r *http.Request) {
 		if !authorized(r, token, m) {
@@ -152,17 +154,16 @@ func newMux(token string, m *monitor) *http.ServeMux {
 			return
 		}
 		events, high := m.eventsSince(r.URL.Query().Get("since"))
+		claude, _ := m.claudeAccounts()
 		filtered := []event{}
 		for _, e := range events {
-			p := e.Provider
-			if p == "" {
-				p = "claude"
-			}
-			if p == provider {
+			if legacyEventName(e, claude) == provider {
+				e.Provider, e.Account = provider, ""
 				filtered = append(filtered, e)
 			}
 		}
 		events = filtered
+		w.Header().Set("Deprecation", "true") // superseded by /v2/events
 		writeJSON(w, map[string]any{
 			"schema":     schemaVersion,
 			"events":     events,
@@ -403,16 +404,4 @@ func localIPs() []string {
 		}
 	}
 	return out
-}
-
-func requestProvider(w http.ResponseWriter, r *http.Request) (string, bool) {
-	p := r.URL.Query().Get("provider")
-	if p == "" {
-		p = "claude"
-	}
-	if p != "codex" && !isClaudeProvider(p) {
-		http.Error(w, "unknown provider", http.StatusBadRequest)
-		return "", false
-	}
-	return p, true
 }

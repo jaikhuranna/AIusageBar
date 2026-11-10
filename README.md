@@ -73,15 +73,16 @@ cd android && ./gradlew :app:assembleRelease    # app/build/outputs/apk/release/
 
 The phone app has five widgets (a 1x1 and a 2x2 ring, a 2x2 dot matrix, a
 4x2 dashboard, and a 4x1 of weekly limits as one twisted thread per account)
-in Nothing OS's style. The 1x1 pools every account of the selected family
-(see **Pooled limits**); the app itself shows each family's session and weekly
-limits with a row per account. Tapping one opens a compact card with both families'
+in Nothing OS's style. Every widget pools all accounts of the selected
+provider, however many there are; the app itself shows each provider's session
+and weekly limits with a bar split per account and a row per account. One
+`GET /v2/usage` feeds all of it. Tapping one opens a compact card with both families'
 limits, a five-hour history graph with a remembered Claude/Codex toggle,
 weekly threads and a refresh. The graph uses a coloured line and gradient
 fill for recorded history, a NOW marker and dashed steps at upcoming resets.
 Those future steps assume no more spending; account-coloured markers show
-reset times and gains where space allows. The graph and threads have no
-animation or glow.
+reset times and gains where space allows. The only motion is a soft glint
+that runs along the bars and threads while a refresh is in progress.
 
 Or skip the build: the phone app's APK is attached to each `widget-v*` release
 on the [Releases](https://github.com/jaikhuranna/AIusageBar/releases) page.
@@ -194,40 +195,74 @@ false`); the numeric cost fields are compatibility placeholders.
 
 | Endpoint | What it does |
 | --- | --- |
-| `GET /usage` | current snapshot for `?provider=claude` (default), `claude2` (second hub account, see **Several Claude accounts**) or `codex`, refreshed first if it's stale (see **Freshness**). Sends an `ETag`; send it back as `If-None-Match` to get `304` when nothing has changed |
-| `GET /events?since=<id>` | alert events for the selected `provider` (default `claude`; append `&provider=claude2` or `&provider=codex`), including threshold crossings and window resets newer than `<id>`, plus the new `high_water` mark |
-| `GET /pool?family=claude\|codex` | the **pooled** limit across a family's accounts, with recorded history and a projection (see **Pooled limits**). Same auth as `/usage`; `ETag`/`If-None-Match` work too |
+| `GET /v2/usage` | **everything in one request**: every provider, every account (any number), the pooled numbers and Claude's cost. Refreshed first if it's stale (see **Freshness**). `?history=<hours>` (0–336) adds each provider's recorded pool for graphs. Sends an `ETag`; send it back as `If-None-Match` to get `304` when nothing has changed |
+| `GET /v2/events?since=<id>` | every alert (threshold crossings and window resets) newer than `<id>`, each naming its `provider` and `account`, plus the new `high_water` mark |
 | `POST /pair` `{"code":"123456"}` | redeems a pairing code for a per-device token (plus `public_url`, if set) |
 | `GET /healthz` | liveness, no auth, no usage data. Says whether a token is needed |
-| `GET /share` | off unless `-share` is set. The selected provider's limits only (`?provider=codex`, `claude2`), never the account email, no token, readable from web pages (see **Show it on a website**) |
+| `GET /share` | off unless `-share` is set. One provider's limits only (`?provider=claude\|codex`, the first account), never the account email, no token, readable from web pages (see **Show it on a website**) |
+| `GET /usage`, `GET /events` | **deprecated** schema-1 routes, kept for older clients (`Deprecation: true`). One account per request: `?provider=claude` (default) is the first Claude account, `claude2`, `claude3`… the next ones, `codex` is Codex |
 
 ```json
 {
-  "schema": 1, "provider": "claude", "cost_available": true,
-  "five_hour": {"utilization": 53, "remaining": 47, "resets_at": "2026-09-21T18:20:00Z", "resets_in_sec": 16631},
-  "seven_day": {"utilization": 41, "remaining": 59, "resets_at": "2026-09-27T00:00:00Z", "resets_in_sec": 469031},
-  "cost_today": 251.02, "cost_session": 25.06, "cost_week": 351.44,
-  "generated_at": "2026-09-21T13:43:29Z", "cache_fetched_at": "2026-09-21T13:43:12Z", "host": "pop-os"
+  "schema": 2, "host": "pop-os", "generated_at": "2026-11-03T21:05:54Z",
+  "providers": [
+    {
+      "id": "claude",
+      "pool": {"accounts": 2, "five_hour_remaining": 31, "seven_day_remaining": 31, "now_remaining": 17.5},
+      "cost": {"today": 5.58, "session": 13.37, "week": 245.64},
+      "accounts": [
+        {"id": "bb8b38cdc4d6", "label": "a@example.com", "cache_fetched_at": "2026-11-03T21:05:49Z",
+         "five_hour": {"utilization": 100, "remaining": 0, "resets_at": "2026-11-03T21:40:00Z", "resets_in_sec": 2045},
+         "seven_day": {"utilization": 73, "remaining": 27, "resets_at": "2026-11-04T12:00:00Z", "resets_in_sec": 53645}},
+        {"id": "9d20f74a3480", "label": "b@example.com", "...": "..."}
+      ]
+    },
+    {"id": "codex", "pool": {"...": "..."}, "cost": null,
+     "accounts": [{"id": "local", "five_hour": {"window_minutes": 300, "...": "..."}, "seven_day": {"window_minutes": 10080, "...": "..."}}]}
+  ]
 }
 ```
+
+- **Providers** are services (`claude`, `codex`); **accounts** are the
+  subscriptions behind one, and there can be any number. A client loops over
+  `accounts` and never names one. An account `id` is stable across restarts and
+  reordering (a short hash of its email in hub mode, `local` for an account read
+  from this machine); `label` is its email when known.
+- `pool` is the accounts together, as a share (0–100) of all of them: two
+  accounts with 45% and 82% left are 63.5%. `now_remaining` takes, per account,
+  the tighter of its two windows (what can be spent right now). `null` when no
+  account has data.
+- `source_error` on a provider means its accounts can't be listed at all (no
+  account signed in to the hub, say); on an account, that account's numbers are
+  stale or missing. Neither is an HTTP error.
+- `cost` is an estimate of the work's API value, not a bill. Only Claude has
+  one (from local transcripts, pooled across accounts), otherwise `null`.
+- With `?history=<hours>`, each provider gets `history`, oldest first:
+  `{"t": <unix>, "five_hour_remaining": 43, "seven_day_remaining": 32,
+  "accounts": {"<id>": {"five_hour_remaining": 86, "five_hour_resets_at": <unix>}}}`.
+  The shares are as in `pool`. An unused five-hour window has no reset time
+  (Codex moves it along with the clock until it's used).
 
 The `ETag` deliberately ignores `generated_at` and `resets_in_sec`: they change
 on every poll but carry no news, and a `304` over a Bluetooth proxy is nearly
 free next to a full body. A `304` means "your copy is still current *now*", so
-use `cache_fetched_at` for the age of the source data when it is present,
-and otherwise use the last successful fetch time. ETags include the
-source fetch time so a fresh quota read updates that age even if usage has
-not changed. ETags also include the provider, source errors and window lengths.
+use each account's `cache_fetched_at` for the age of the data when it is
+present, and otherwise the last successful fetch time. ETags include the
+source fetch times, so a fresh quota read updates that age even if usage has
+not changed.
 
-`five_hour` and `seven_day` retain their schema-1 names for both providers.
-For Codex these carry the primary and secondary windows, respectively, and
-include `window_minutes`: use that duration for labels, pace and countdown
-fractions. Neither window has a fixed duration; an hourly primary and daily
-secondary are also supported. Reset times always come from `resets_at`. Optional `source_error`
-means the upstream source is unavailable; any attached limits are stale.
-Older bridges that omit `provider` and `cost_available` are treated as Claude.
-An optional `account` (the subscription's email) is sent in hub mode; clients
-that don't know it ignore it.
+`five_hour` and `seven_day` keep their names for every provider. For Codex
+these carry the primary and secondary windows, and include `window_minutes`:
+use that duration for labels, pace and countdown fractions. Neither window has
+a fixed duration; an hourly primary and daily secondary are also supported.
+Reset times always come from `resets_at`.
+
+The deprecated `GET /usage` answers one account in the schema-1 shape
+(`provider`, `account`, `account_id`, `cost_available`, `five_hour`,
+`seven_day`, `cost_today`/`cost_session`/`cost_week`, `cache_fetched_at`,
+`host`); `GET /events?provider=` filters to that account. Older bridges that
+omit `provider` and `cost_available` are treated as Claude. `GET /pool` is
+gone: `/v2/usage` carries the pool and its history.
 
 ### Freshness
 
@@ -250,61 +285,15 @@ of the numbers. The bridge never talks to Anthropic itself.
 ./aiusage-server -serve :8765 -claude /opt/bin/claude # if claude isn't on PATH or in ~/.local/bin
 ```
 
-### Pooled limits (`/pool`)
+### Pooled history
 
-`GET /pool?family=claude|codex` (default `claude`; anything else is `400`;
-optional `days=1..14` sets how much history to return, default 7) answers "how
-much can I still use across all my accounts?". Claude's family is every hub
-account, Codex's is a pool of one. Numbers are in *account-percent*: one account
-is 100, so two accounts have `capacity_pct` 200. The wire types are in
-`internal/protocol/pool.go`.
-
-```json
-{
-  "family": "claude", "accounts": 2, "capacity_pct": 200,
-  "remaining_pct": 131.0, "five_hour_remaining_pct": 103.0, "effective_remaining_pct": 103.0,
-  "burn_pct_per_hour": 1.63,
-  "next_reset": {"at": "2026-11-01T02:48:00Z", "gain_pct": 65.4},
-  "first_empty_at": "2026-11-06T05:29:57Z", "pool_empty_at": null,
-  "members": [{"provider": "claude", "account": "a@x.com", "five_hour": {"...": "as /usage"}, "seven_day": {"...": "as /usage"}, "source_error": ""}],
-  "history": [{"t": 1793393280, "remaining_pct": 131.0, "five_hour_remaining_pct": 103.0, "effective_remaining_pct": 103.0}],
-  "projection": [{"t": 1793393280, "remaining_pct": 131.0, "reset": false}],
-  "generated_at": "2026-10-31T02:48:00Z", "source_error": ""
-}
-```
-
-- `remaining_pct` is the weekly pool (Σ `100 - seven_day.utilization`);
-  `five_hour_remaining_pct` the same over the five-hour windows;
-  `effective_remaining_pct` sums, per account, the smaller of the two, which is
-  what is usable right now. A window an account doesn't report stands in for the
-  other one.
-- `burn_pct_per_hour` is how fast `remaining_pct` dropped over the last 3 hours
-  of history (resets inside the window don't offset it); `null` until there's a
-  minute of history.
-- `projection` plays the pool forward 7 days: one point per hour plus, at each
-  weekly reset, two points with the same `t` (value just before, then the value
-  after with `reset: true`). It drains at the burn rate split evenly across the
-  accounts that still have weekly capacity, never below 0, and an account
-  jumps back to 100 at its `seven_day.resets_at` (and every window length after:
-  7 days, or Codex's `window_minutes`). With no burn it is flat apart from the
-  step-ups.
-- `first_empty_at` / `pool_empty_at` come from that projection (`null` if not
-  within 7 days; `pool_empty_at` is "now" if every account is already at 0).
-  `next_reset` is the soonest reset and what it adds back.
-- No account with data (Claude without a signed-in hub account, say) gives
-  `accounts: 0`, empty arrays and a `source_error`; it is not an HTTP error.
-
-History is sampled by the poll loop and on each `/pool` request whenever the
-pool's numbers change (at least 5 minutes apart, plus an hourly sample even if
-nothing changed), kept for 14 days and stored as JSON lines in
-`$XDG_STATE_HOME/aiusagebar/pool-history-<family>.jsonl` (mode 0600), so it
-survives restarts. The `ETag` covers the underlying snapshots and a 15-minute
-time bucket, because the projection is anchored at "now".
-New history samples also include `five_hour_remaining` (remaining percent,
-0–100) and `five_hour_resets_at` (Unix seconds), maps keyed by provider such
-as `claude`, `claude2` or `codex`. Only accounts reporting a five-hour window
-are included, and idle windows may have no reset. Older samples omit these
-maps; clients can fall back to the pooled five-hour sum.
+The pool of each provider is sampled by the poll loop and on each
+`/v2/usage` request whenever its numbers change (at least 5 minutes apart, plus
+an hourly sample even if nothing changed), kept for 14 days and stored as JSON
+lines in `$XDG_STATE_HOME/aiusagebar/pool-history-<provider>.jsonl` (mode 0600),
+so it survives restarts. Samples written before account ids are keyed by the
+old provider names (`claude`, `claude2`, `codex`); `/v2/usage` renames them to
+the account ids.
 
 ### Several Claude accounts (CLIProxyAPI hub)
 
@@ -320,17 +309,17 @@ hub and it reads each account's limits from there instead:
 The key file is env-style and must hold a `CPA_MGMT_KEY=...` line (the hub's
 management key; it is re-read on every poll and never logged). In this mode:
 
-- The hub's enabled Claude accounts, sorted by email, become providers `claude`
-  (first) and `claude2` (second). A missing account is a `source_error`.
+- Every enabled Claude account in the hub is served, sorted by email, with no
+  limit on how many. With none signed in, Claude has a `source_error`.
 - The hub is asked at most every 5 minutes (15s timeout): its management
   `auth-files` route lists accounts, and its `api-call` route fetches
   Anthropic's usage for each one on the account's own token. The **hub** calls
   Anthropic; the server only talks to the hub. The `claude -p /usage`
   refresher is not used. If the hub fails, the last limits are kept and
   `source_error` says so.
-- Transcripts are pooled across accounts, so the cost estimate stays on
-  `claude` (windowed by that account's resets); `claude2` has
-  `cost_available: false`. Alerts are armed separately for each provider.
+- Transcripts are pooled across accounts, so there is one Claude cost estimate
+  (windowed by the first account's resets). Alerts are armed separately for
+  each account.
 
 Claude's `resets_at` is rounded to the minute: Anthropic's value wobbles by a second
 between fetches, which would otherwise look like the window rolling over. Codex reset times
@@ -528,8 +517,10 @@ Anything can read the bridge, not just the watch. Here's the whole integration:
    Store the token. If you paired on the LAN, switch to `public_url` for later
    requests.
 3. **Read.** Send `Authorization: Bearer <token>` on every request, never
-   `?token=`. Poll `GET /usage` with `If-None-Match: <last ETag>`: a `304`
-   means nothing changed. For notifications, poll `GET /events?since=<high_water>`
+   `?token=`. Poll `GET /v2/usage` (one request for every provider and
+   account) with `If-None-Match: <last ETag>`: a `304` means nothing changed.
+   Loop over `providers[].accounts[]`; never hard-code how many accounts
+   there are. For notifications, poll `GET /v2/events?since=<high_water>`
    and deduplicate by `dedupe_key`. The bridge is the only thing that decides
    an alert, so don't re-derive thresholds in your client.
 4. **Handle** `401` as "pair again"; your device was revoked or the state was
@@ -538,7 +529,7 @@ Anything can read the bridge, not just the watch. Here's the whole integration:
 Rules of thumb:
 - Date your data from when you fetched it, not from `generated_at`; or
   better, from `cache_fetched_at` when it's there.
-- Don't add a refresh button that does anything but `GET /usage`: that
+- Don't add a refresh button that does anything but `GET /v2/usage`: that
   request already refreshes.
 - Take reset times only from `resets_at`.
 - Never label the cost numbers as a bill.

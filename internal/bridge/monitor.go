@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"log"
 	"math/big"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,11 +35,12 @@ type monitor struct {
 	codex     *codexSource
 	codexSnap wireSnapshot
 	hub       *hubSource
-	hubSnaps  map[string]wireSnapshot // claude2 and later; "claude" is snap
-	pools     map[string]*poolHistory // per family, see pool.go
+	// claude is every Claude account in order (one without a hub); the first
+	// carries the pooled cost. claudeErr says why it is empty.
+	claude    []wireSnapshot
+	claudeErr string
+	pools     map[string]*poolHistory // per provider, see pool.go
 	st        *state
-	snap      wireSnapshot
-	etag      string
 
 	thresholds []int
 	hysteresis int
@@ -61,20 +63,21 @@ type monitor struct {
 	started time.Time
 }
 
+// localID is the account id of a provider's only account when the server
+// reads it from this machine (Claude without a hub, Codex).
+const localID = "local"
+
 func newMonitor(thresholds []int, hysteresis int) *monitor {
 	pools := map[string]*poolHistory{}
 	for _, f := range poolFamilies {
 		pools[f] = loadPoolHistory(poolHistoryPath(f), time.Now())
 	}
-	initial := wireOf(snapshot{sourceError: "Waiting for the first server sample."})
 	return &monitor{
-		snap:       initial,
-		etag:       etagOf(initial),
+		claudeErr:  "Waiting for the first server sample.",
 		st:         loadState(statePath()),
 		thresholds: thresholds,
 		hysteresis: hysteresis,
 		pending:    map[string]time.Time{},
-		hubSnaps:   map[string]wireSnapshot{},
 		pools:      pools,
 		started:    time.Now(),
 	}
@@ -118,47 +121,101 @@ func (m *monitor) run(ctx context.Context) {
 	}
 }
 
+// poll samples every Claude account and the pooled cost. It is the sampler
+// loop's Claude round and the only caller of gather().
 func (m *monitor) poll() {
-	var s snapshot
+	var accts []snapshot
+	provErr := ""
 	if m.hub != nil {
-		// Limits come from the hub's first account; the cost is pooled.
-		s = withCost(m.hub.slot(0))
-	} else {
-		s = gather() // the only place the transcripts get scanned
-	}
-	w := wireOf(s)
-
-	m.mu.Lock()
-	m.snap = w
-	m.etag = etagOf(w)
-	var fired []event
-	if s.sourceError == "" {
-		fired = m.evaluateLocked(s, time.Now())
-	}
-	if len(fired) > 0 {
-		if err := m.st.save(); err != nil {
-			log.Printf("state save: %v", err)
+		accts, provErr = m.hub.all()
+		if len(accts) > 0 {
+			// The transcripts are pooled; the first account's windows date the cost.
+			accts[0] = withCost(accts[0])
 		}
+	} else {
+		s := gather() // the only place the transcripts get scanned
+		s.provider, s.id = "claude", localID
+		accts = []snapshot{s}
 	}
-	m.mu.Unlock()
-
-	for _, e := range fired {
-		log.Printf("event %s %s %s (%d%%)", e.ID, e.Kind, e.Window, e.Snapshot.Utilization)
-	}
+	m.storeClaude(accts, provErr, false)
 }
 
-// evaluateLocked compares the new sample against the persisted arming state and
-// returns any events it appended. Hysteresis lives here and nowhere else.
-func (m *monitor) evaluateLocked(s snapshot, now time.Time) []event {
-	return m.evaluateProviderLocked(s, now, "claude")
+// pollHub re-reads the hub's accounts without rescanning the transcripts for
+// the cost. The hub itself limits how often it is really asked.
+func (m *monitor) pollHub() {
+	if m.hub == nil {
+		return
+	}
+	accts, provErr := m.hub.all()
+	m.storeClaude(accts, provErr, true)
 }
 
-func (m *monitor) evaluateProviderLocked(s snapshot, now time.Time, provider string) []event {
+func (m *monitor) storeClaude(accts []snapshot, provErr string, keepCost bool) {
+	wires := make([]wireSnapshot, len(accts))
+	for i, s := range accts {
+		wires[i] = wireOf(s)
+		wires[i].CostAvailable = i == 0
+	}
+	now := time.Now()
+	m.mu.Lock()
+	if keepCost && len(wires) > 0 && len(m.claude) > 0 {
+		old := m.claude[0]
+		wires[0].CostToday, wires[0].CostSession, wires[0].CostWeek = old.CostToday, old.CostSession, old.CostWeek
+	}
+	m.claude, m.claudeErr = wires, provErr
 	var fired []event
-	prefix := ""
-	if provider != "claude" {
-		prefix = provider + ":"
+	for i, s := range accts {
+		if s.sourceError != "" {
+			continue
+		}
+		// The first two accounts were the old "claude" and "claude2"
+		// providers; their alert state moves to the account id once.
+		var legacy []string
+		switch i {
+		case 0:
+			legacy = []string{""}
+		case 1:
+			legacy = []string{"claude2:"}
+		}
+		fired = append(fired, m.evaluateLocked(s, now, legacy...)...)
 	}
+	m.saveIfFiredLocked(fired)
+	m.mu.Unlock()
+	logEvents(fired)
+}
+
+func (m *monitor) saveIfFiredLocked(fired []event) {
+	if len(fired) == 0 {
+		return
+	}
+	if err := m.st.save(); err != nil {
+		log.Printf("state save: %v", err)
+	}
+}
+
+func logEvents(fired []event) {
+	for _, e := range fired {
+		log.Printf("event %s %s %s/%s %s (%d%%)", e.ID, e.Kind, e.Provider, e.Account, e.Window, e.Snapshot.Utilization)
+	}
+}
+
+// evaluateLocked compares an account's new sample against the persisted
+// arming state and returns any events it appended. Hysteresis lives here and
+// nowhere else. legacy, when given, is the state-key prefix the account had
+// before accounts had ids; that state is adopted the first time.
+func (m *monitor) evaluateLocked(s snapshot, now time.Time, legacy ...string) []event {
+	provider, id := s.provider, s.id
+	if provider == "" {
+		provider = "claude"
+	}
+	if id == "" {
+		id = localID
+	}
+	prefix := provider + "/" + id + ":"
+	if len(legacy) > 0 {
+		m.st.adopt(legacy[0], prefix)
+	}
+	var fired []event
 	at := now.UTC().Format(time.RFC3339)
 
 	for _, win := range []struct {
@@ -181,10 +238,13 @@ func (m *monitor) evaluateProviderLocked(s snapshot, now time.Time, provider str
 		snap := eventSnap{Utilization: util, ResetsInSec: resetsIn}
 
 		// A window whose resets_at moved has rolled over: good news, and the
-		// thresholds below re-arm on the same signal.
-		if prev := m.st.LastReset[stateKey]; prev != "" && resetsAt != "" && resetsAt != prev {
+		// thresholds below re-arm on the same signal. An untouched window is
+		// the exception: Codex moves its reset along with the clock until it
+		// is used, which is no rollover until the old reset time has passed.
+		if prev := m.st.LastReset[stateKey]; prev != "" && resetsAt != "" && resetsAt != prev && (util > 0 || !now.Before(parseTime(prev))) {
 			fired = append(fired, m.st.appendEvent(event{
 				Provider:  provider,
+				Account:   id,
 				DedupeKey: stateKey + ":reset:" + resetsAt,
 				Kind:      "window_reset",
 				Window:    win.name,
@@ -213,6 +273,7 @@ func (m *monitor) evaluateProviderLocked(s snapshot, now time.Time, provider str
 			}
 			fired = append(fired, m.st.appendEvent(event{
 				Provider:  provider,
+				Account:   id,
 				DedupeKey: fmt.Sprintf("%s:%d:%s", stateKey, th, resetsAt),
 				Kind:      "threshold_crossed",
 				Window:    win.name,
@@ -227,6 +288,11 @@ func (m *monitor) evaluateProviderLocked(s snapshot, now time.Time, provider str
 	return fired
 }
 
+func parseTime(s string) time.Time {
+	t, _ := time.Parse(time.RFC3339, s)
+	return t
+}
+
 // freshen is called before answering a client: if Claude Code's cache was
 // stale and the CLI just refreshed it, resample now rather than serve the old
 // sample for up to pollInterval. The refresher's lock keeps this to one extra
@@ -235,12 +301,6 @@ func (m *monitor) freshen() {
 	if m.refresh.ensureFresh() {
 		m.poll()
 	}
-}
-
-func (m *monitor) latest() (wireSnapshot, string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.snap, m.etag
 }
 
 // eventsSince returns events with an id strictly greater than since ("" = all
@@ -352,7 +412,7 @@ func (m *monitor) authRequired(shared string) bool {
 // A 304 means "your copy is still current as of now".
 func etagOf(w wireSnapshot) string {
 	h := sha256.New()
-	fmt.Fprintf(h, "v%d|%s|%s|%s|%s|%t|", schemaVersion, w.Host, w.Provider, w.SourceError, w.Account, w.CostAvailable)
+	fmt.Fprintf(h, "v%d|%s|%s|%s|%s|%s|%t|", schemaVersion, w.Host, w.Provider, w.SourceError, w.Account, w.AccountID, w.CostAvailable)
 	// Source age is visible data. A successful upstream refresh must reach
 	// clients even when utilization is unchanged, or they eventually dim a
 	// perfectly fresh quota snapshot.
@@ -399,58 +459,30 @@ func (m *monitor) pollCodex() {
 	m.codexMu.Lock()
 	defer m.codexMu.Unlock()
 	s := m.codex.sample()
+	s.provider, s.id = "codex", localID
 	m.mu.Lock()
 	m.codexSnap = wireOf(s)
+	var fired []event
 	if s.sourceError == "" {
-		if fired := m.evaluateProviderLocked(s, time.Now(), "codex"); len(fired) > 0 {
-			if err := m.st.save(); err != nil {
-				log.Printf("state save: %v", err)
-			}
-		}
+		fired = m.evaluateLocked(s, time.Now(), "codex:")
 	}
+	m.saveIfFiredLocked(fired)
 	m.mu.Unlock()
+	logEvents(fired)
 }
 
-// pollHub samples the hub's accounts after the first, which have no cost
-// figure of their own. The hub itself limits how often it is really asked.
-func (m *monitor) pollHub() {
-	if m.hub == nil {
-		return
-	}
-	for i := 1; i < len(claudeProviders); i++ {
-		s := m.hub.slot(i)
-		m.mu.Lock()
-		m.hubSnaps[s.provider] = wireOf(s)
-		if s.sourceError == "" {
-			if fired := m.evaluateProviderLocked(s, time.Now(), s.provider); len(fired) > 0 {
-				if err := m.st.save(); err != nil {
-					log.Printf("state save: %v", err)
-				}
-			}
-		}
-		m.mu.Unlock()
-	}
-}
-
-func (m *monitor) latestFor(provider string) (wireSnapshot, string) {
-	if provider == "claude" {
-		return m.latest()
-	}
+// claudeAccounts is a copy of every Claude account's latest snapshot.
+func (m *monitor) claudeAccounts() ([]wireSnapshot, string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	s := m.codexSnap
-	switch {
-	case provider == "codex" && s.Provider == "":
-		s = wireOf(snapshot{provider: "codex", sourceError: "Waiting for Codex on the desktop."})
-	case provider != "codex":
-		s = m.hubSnaps[provider]
-		if s.Provider == "" {
-			msg := "Waiting for the first hub sample."
-			if m.hub == nil {
-				msg = "Needs the CLIProxyAPI hub: start the server with -cliproxy-url."
-			}
-			s = wireOf(snapshot{provider: provider, sourceError: msg})
-		}
+	return slices.Clone(m.claude), m.claudeErr
+}
+
+func (m *monitor) codexAccount() wireSnapshot {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.codexSnap.Provider == "" {
+		return wireOf(snapshot{provider: "codex", id: localID, sourceError: "Waiting for Codex on the desktop."})
 	}
-	return s, etagOf(s)
+	return m.codexSnap
 }

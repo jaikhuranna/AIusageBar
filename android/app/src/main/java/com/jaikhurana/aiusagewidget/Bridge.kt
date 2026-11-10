@@ -7,40 +7,38 @@ import java.net.URL
 
 /** The AIusageBar bridge's HTTP API. Blocking; call off the main thread. */
 object Bridge {
-    sealed interface Usage {
-        data class Fresh(val body: String, val etag: String?) : Usage
-        data object NotModified : Usage
-        data object Unauthorized : Usage
-        /** The bridge doesn't have this endpoint: an older server, for `/pool`. */
-        data object NotFound : Usage
-        data class Failed(val reason: String) : Usage
+    sealed interface Answer {
+        data class Fresh(val body: String, val etag: String?) : Answer
+        data object NotModified : Answer
+        data object Unauthorized : Answer
+        data class Failed(val reason: String) : Answer
     }
 
     data class Paired(val token: String, val publicUrl: String?, val host: String)
 
-    fun usage(base: String, token: String, etag: String?, provider: UsageProvider = UsageProvider.CLAUDE): Usage =
-        get("$base/usage?provider=${provider.wire}", token, etag)
+    /**
+     * `GET /v2/usage`: every provider and account in one request, with the
+     * hours of recorded history the card's graph draws.
+     */
+    fun usage(base: String, token: String, etag: String?): Answer =
+        get("$base/v2/usage?history=${SessionChart.BACK.toHours()}", token, etag)
 
-    /** `GET /pool`: one family's pooled limits, history and projection. Older bridges answer 404. */
-    fun pool(base: String, token: String, etag: String?, family: PoolFamily): Usage =
-        get("$base/pool?family=${family.wire}", token, etag)
-
-    private fun get(url: String, token: String, etag: String?): Usage = try {
+    private fun get(url: String, token: String, etag: String?): Answer = try {
         val c = open(url, token)
         etag?.let { c.setRequestProperty("If-None-Match", it) }
         try {
             when (c.responseCode) {
-                200 -> Usage.Fresh(c.inputStream.bufferedReader().use { it.readText() }, c.getHeaderField("ETag"))
-                304 -> Usage.NotModified
-                401 -> Usage.Unauthorized
-                404 -> Usage.NotFound
-                else -> Usage.Failed("HTTP ${c.responseCode}")
+                200 -> Answer.Fresh(c.inputStream.bufferedReader().use { it.readText() }, c.getHeaderField("ETag"))
+                304 -> Answer.NotModified
+                401 -> Answer.Unauthorized
+                // 404 is a server older than /v2/usage: update the server.
+                else -> Answer.Failed("HTTP ${c.responseCode}")
             }
         } finally {
             c.disconnect()
         }
     } catch (e: IOException) {
-        Usage.Failed(e.message ?: "network error")
+        Answer.Failed(e.message ?: "network error")
     }
 
     fun pair(base: String, code: String, name: String): Result<Paired> = try {

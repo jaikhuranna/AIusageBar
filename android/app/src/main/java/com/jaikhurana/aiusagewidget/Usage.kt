@@ -172,7 +172,7 @@ fun ResetArrow(color: Color, size: androidx.compose.ui.unit.Dp) {
 }
 
 @Composable
-private fun AccountRow(m: Member, index: Int, limit: Limit, family: PoolFamily, now: Instant, fg: Color, headline: FontFamily) {
+private fun AccountRow(m: Member, index: Int, limit: Limit, family: UsageProvider, now: Instant, fg: Color, headline: FontFamily) {
     val e = m.window(limit)
     Row(verticalAlignment = Alignment.CenterVertically) {
         Badge(m.number, Color(Render.memberColor(family, index)), fg)
@@ -210,12 +210,12 @@ fun Badge(number: Int, color: Color, fg: Color) {
  * account's number in dots at the segment's start.
  */
 @Composable
-fun SegmentBar(meter: Meter, family: PoolFamily, fg: Color, modifier: Modifier, numbered: Boolean = false, slim: Boolean = false) {
+fun SegmentBar(meter: Meter, family: UsageProvider, fg: Color, modifier: Modifier, numbered: Boolean = false) {
     val bg = androidx.compose.ui.res.colorResource(R.color.widget_bg)
-    Canvas(modifier) {
-        val gap = (if (slim) 3.dp else 4.dp).toPx()
+    Canvas(modifier.sweep()) {
+        val gap = 4.dp.toPx()
         val spans = segmentSpans(size.width, meter.segments.size.coerceAtLeast(1), gap)
-        val r = if (slim) size.height / 2 else 7.dp.toPx()
+        val r = 7.dp.toPx()
         meter.segments.forEachIndexed { i, seg ->
             val span = spans[i]
             val w = span.endInclusive - span.start
@@ -225,15 +225,11 @@ fun SegmentBar(meter: Meter, family: PoolFamily, fg: Color, modifier: Modifier, 
             val color = Color(Render.memberColor(family, i))
             val litW = (seg.left ?: 0f).coerceIn(0f, 1f) * w
             clipPath(shape) {
-                // The spent stretch is the widgets' dot-matrix: a grid, or one row of dots when slim.
-                if (!slim) drawRect(fg.copy(alpha = 0.05f), Offset(span.start, 0f), Size(w, size.height))
-                clipRect(span.start + litW, 0f, span.endInclusive, size.height) {
-                    if (slim) dotGrid(span.start, w, fg.copy(alpha = 0.3f), pitch = size.height + 2.dp.toPx(), r = size.height * 0.36f)
-                    else dotGrid(span.start, w, fg.copy(alpha = 0.22f))
-                }
-                if (litW > 0f) drawRect(color.copy(alpha = if (slim) 1f else 0.88f), Offset(span.start, 0f), Size(litW, size.height))
+                drawRect(fg.copy(alpha = 0.05f), Offset(span.start, 0f), Size(w, size.height))
+                clipRect(span.start + litW, 0f, span.endInclusive, size.height) { dotGrid(span.start, w, fg.copy(alpha = 0.22f)) }
+                if (litW > 0f) drawRect(color.copy(alpha = 0.88f), Offset(span.start, 0f), Size(litW, size.height))
             }
-            if (!slim) seg.timeLeft?.takeIf { seg.left != null }?.let { t ->
+            seg.timeLeft?.takeIf { seg.left != null }?.let { t ->
                 val x = (span.start + t * w).coerceIn(span.start + 2.dp.toPx(), span.endInclusive - 2.dp.toPx())
                 drawLine(fg, Offset(x, -2.dp.toPx()), Offset(x, size.height + 2.dp.toPx()), 2.dp.toPx(), StrokeCap.Round)
             }
@@ -255,8 +251,10 @@ fun SegmentBar(meter: Meter, family: PoolFamily, fg: Color, modifier: Modifier, 
 }
 
 /** The spent stretch's texture: a fine grid of dots, the widgets' dot-matrix at small size. */
-private fun DrawScope.dotGrid(left: Float, width: Float, color: Color, pitch: Float = 4.dp.toPx(), r: Float = 0.8.dp.toPx()) {
-    var y = if (pitch > size.height) size.height / 2 else pitch / 2 + (size.height % pitch) / 2
+private fun DrawScope.dotGrid(left: Float, width: Float, color: Color) {
+    val pitch = 4.dp.toPx()
+    val r = 0.8.dp.toPx()
+    var y = pitch / 2 + (size.height % pitch) / 2
     while (y < size.height) {
         var x = left + pitch / 2
         while (x < left + width) {
@@ -271,7 +269,7 @@ private fun DrawScope.dotText(text: String, left: Float, top: Float, pitch: Floa
     DotFont.forEachDot(text) { c, row -> drawCircle(color, pitch * 0.42f, Offset(left + (c + 0.5f) * pitch, top + (row + 0.5f) * pitch)) }
 }
 
-/** Every account's week as the 4x1 draws it, twisted together. Static: no reveal, no glow. */
+/** Every account's week as the 4x1 draws it, twisted together. Static but for the refresh glint ([sweep]). */
 @Composable
 fun Threads(strands: List<ThreadStrand>, fg: Color, height: androidx.compose.ui.unit.Dp) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -279,7 +277,7 @@ fun Threads(strands: List<ThreadStrand>, fg: Color, height: androidx.compose.ui.
         BoxWithConstraints(Modifier.fillMaxWidth().height(height)) {
             val px = with(LocalDensity.current) { constraints.maxWidth to height.roundToPx() }
             val layers = remember(strands, px) { Render.threads(strands, px.first, px.second, fancy = true) }
-            Image(layers.accent.asImageBitmap(), "Weekly left, every account", Modifier.fillMaxSize())
+            Image(layers.accent.asImageBitmap(), "Weekly left, every account", Modifier.fillMaxSize().sweep())
         }
     }
 }

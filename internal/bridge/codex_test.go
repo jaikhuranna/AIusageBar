@@ -184,8 +184,7 @@ func TestCodexRPCTimeout(t *testing.T) {
 
 func TestProviderRoutesAndAuth(t *testing.T) {
 	m := newTestMonitor(t)
-	m.snap = wireOf(sample(10, time.Now().Add(time.Hour)))
-	m.etag = etagOf(m.snap)
+	m.claude = []wireSnapshot{claudeWire(sample(10, time.Now().Add(time.Hour)))}
 	var reads int
 	m.codex = &codexSource{read: func(context.Context) (snapshot, error) { reads++; return sample(80, time.Now().Add(time.Hour)), nil }}
 	mux := newMux("secret", m)
@@ -233,13 +232,15 @@ func TestProviderRoutesAndAuth(t *testing.T) {
 
 func TestProviderAlertsAreIndependent(t *testing.T) {
 	m := newTestMonitor(t)
+	m.claude = []wireSnapshot{claudeWire(sample(10, time.Now().Add(time.Hour)))}
 	s := sample(81, time.Now().Add(time.Hour))
 	for _, p := range []string{"claude", "codex"} {
-		got := m.evaluateProviderLocked(s, time.Now(), p)
-		if len(got) != 1 || got[0].Provider != p {
+		s.provider = p
+		got := m.evaluateLocked(s, time.Now())
+		if len(got) != 1 || got[0].Provider != p || got[0].Account != localID {
 			t.Fatalf("provider %s didn't fire independently: %+v", p, got)
 		}
-		if again := m.evaluateProviderLocked(s, time.Now(), p); len(again) != 0 {
+		if again := m.evaluateLocked(s, time.Now()); len(again) != 0 {
 			t.Fatal("crossing fired twice")
 		}
 	}
@@ -269,7 +270,7 @@ func TestProviderAlertsAreIndependent(t *testing.T) {
 			}
 		}
 	}
-	if got := fmt.Sprint(m.st.Fired); !strings.Contains(got, "codex:five_hour:80") {
+	if got := fmt.Sprint(m.st.Fired); !strings.Contains(got, "codex/local:five_hour:80") {
 		t.Fatal("Codex alert state not namespaced")
 	}
 }

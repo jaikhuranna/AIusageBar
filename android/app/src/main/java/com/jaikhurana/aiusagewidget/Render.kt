@@ -45,24 +45,24 @@ object Render {
     fun accent(provider: UsageProvider): Int = when (provider) {
         UsageProvider.CLAUDE -> ORANGE
         UsageProvider.CODEX -> GREEN
-        UsageProvider.CLAUDE2 -> CLAUDE2
     }
     const val ORANGE = 0xFFD97757.toInt()
     /**
-     * Claude 2: a tan sibling of Claude's orange, so both read as Claude. Less
-     * red than the orange, well short of the timer yellow, and as legible on the
-     * light card as the orange and green are (about 2.6:1).
+     * Claude's second account: a tan sibling of the orange, so both read as
+     * Claude. Less red than the orange, well short of the timer yellow, and as
+     * legible on the light card as the orange and green are (about 2.6:1).
      */
-    const val CLAUDE2 = 0xFFBF8B5A.toInt()
+    const val TAN = 0xFFBF8B5A.toInt()
     /**
-     * Account [index] of a family: the first in the family's own colour, the
-     * second in its sibling (Claude 2's tan), and more in further shades, so
-     * every thread and segment of a family reads as that family.
+     * Account [index] of a provider: the first in the provider's own colour,
+     * the second in its sibling (Claude's tan), and more in further shades
+     * (they repeat past the last), so every thread and segment of a provider
+     * reads as that provider.
      */
-    fun memberColor(family: PoolFamily, index: Int): Int {
+    fun memberColor(family: UsageProvider, index: Int): Int {
         val shades = when (family) {
-            PoolFamily.CLAUDE -> intArrayOf(ORANGE, CLAUDE2, 0xFFE9A07E.toInt(), 0xFF9E5A3C.toInt())
-            PoolFamily.CODEX -> intArrayOf(GREEN, 0xFF6CC9A9.toInt(), 0xFF0B7559.toInt())
+            UsageProvider.CLAUDE -> intArrayOf(ORANGE, TAN, 0xFFE9A07E.toInt(), 0xFF9E5A3C.toInt())
+            UsageProvider.CODEX -> intArrayOf(GREEN, 0xFF6CC9A9.toInt(), 0xFF0B7559.toInt())
         }
         return shades[index.coerceAtLeast(0) % shades.size]
     }

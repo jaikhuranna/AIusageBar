@@ -38,7 +38,9 @@ type Snapshot struct {
 	SourceError string `json:"source_error,omitempty"`
 	// Account is the email of the subscription behind these limits, when the
 	// server knows it (hub mode). Additive: older clients ignore it.
-	Account       string  `json:"account,omitempty"`
+	Account string `json:"account,omitempty"`
+	// AccountID is the account's stable id, as in /v2/usage.
+	AccountID     string  `json:"account_id,omitempty"`
 	CostAvailable bool    `json:"cost_available"`
 	Schema        int     `json:"schema"`
 	FiveHour      *Window `json:"five_hour"`

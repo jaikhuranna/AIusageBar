@@ -9,68 +9,64 @@ import kotlin.math.roundToInt
 enum class Limit(val title: String) { SESSION("Session"), WEEK("Weekly") }
 
 /**
- * One account of a family, numbered from 1 in the bridge's order. [session]
+ * One account of a provider, numbered from 1 in the bridge's order. [id] is
+ * the bridge's stable account id; [account] its email when known. [session]
  * and [week] are already [effective], so a reset that passed offline is full.
  */
 data class Member(
     val number: Int,
-    val provider: String,
+    val id: String,
     val account: String?,
     val session: Effective?,
     val week: Effective?,
     val sessionLength: Duration = Look.SESSION,
     val weekLength: Duration = Look.WEEK,
     val error: String? = null,
+    /** The provider's own name, shown when the bridge doesn't know the email. */
+    val providerTitle: String = "",
 ) {
-    /** The email when the bridge knows it, else the provider's own name ("Codex"). */
-    val name: String get() = account ?: UsageProvider.entries.firstOrNull { it.wire == provider }?.title ?: provider
+    val name: String get() = account ?: providerTitle
 
     fun window(limit: Limit): Effective? = if (limit == Limit.SESSION) session else week
     fun length(limit: Limit): Duration = if (limit == Limit.SESSION) sessionLength else weekLength
 
     companion object {
-        fun of(number: Int, provider: String, account: String?, fiveHour: LimitWindow?, sevenDay: LimitWindow?, error: String?, now: Instant) =
+        fun of(number: Int, provider: UsageProvider, a: Account, now: Instant) =
             Member(
-                number, provider, account, fiveHour?.effective(now), sevenDay?.effective(now),
-                fiveHour?.windowMinutes?.let { Duration.ofMinutes(it.toLong()) } ?: Look.SESSION,
-                sevenDay?.windowMinutes?.let { Duration.ofMinutes(it.toLong()) } ?: Look.WEEK,
-                error,
+                number, a.id, a.label, a.fiveHour?.effective(now), a.sevenDay?.effective(now),
+                a.fiveHour?.windowMinutes?.let { Duration.ofMinutes(it.toLong()) } ?: Look.SESSION,
+                a.sevenDay?.windowMinutes?.let { Duration.ofMinutes(it.toLong()) } ?: Look.WEEK,
+                a.sourceError, provider.title,
             )
     }
 }
 
 /**
- * A family as the app and the card show it: its accounts, how old the numbers
- * are, and the bridge's reason when there are none. Built from `/pool` when the
- * bridge has it (any number of accounts), else from the per-provider
- * snapshots (an older bridge answers 404 to `/pool`).
+ * A provider as the app and the card show it: its accounts (any number), how
+ * old the numbers are, and the bridge's reason when there are none.
  */
 data class FamilyView(
-    val family: PoolFamily,
+    val family: UsageProvider,
     val members: List<Member>,
     val fetchedAt: Long,
     val offline: Boolean,
     val error: String?,
-    /** `/pool`'s recorded five-hour samples, oldest first; empty from the per-provider fallback. */
+    /** Recorded five-hour samples, oldest first. */
     val history: List<SessionSample> = emptyList(),
 ) {
     val known: List<Member> get() = members.filter { it.session != null || it.week != null }
 
     companion object {
-        fun of(pool: Pool, fetchedAt: Long, offline: Boolean, now: Instant) = FamilyView(
-            pool.family,
-            pool.members.mapIndexed { i, m -> Member.of(i + 1, m.provider, m.account, m.fiveHour, m.sevenDay, m.sourceError, now) },
-            fetchedAt, offline, pool.sourceError, pool.history,
-        )
-
-        /** The fallback: one member per provider of the family that has numbers. */
-        fun of(family: PoolFamily, snapshots: List<Snapshot?>, fetchedAt: Long, offline: Boolean, now: Instant): FamilyView {
-            val withData = snapshots.filterNotNull().filter { it.fiveHour != null || it.sevenDay != null }
+        /** [fetchedAt] is when the answer arrived; the oldest account's own age wins when it has one. */
+        fun of(provider: UsageProvider, usage: ProviderUsage?, fetchedAt: Long, offline: Boolean, now: Instant): FamilyView {
+            val accounts = usage?.accounts.orEmpty()
+            val age = accounts.mapNotNull { it.cacheFetchedAt?.toEpochMilli() }.minOrNull() ?: fetchedAt
             return FamilyView(
-                family,
-                withData.mapIndexed { i, s -> Member.of(i + 1, s.provider.wire, s.account, s.fiveHour, s.sevenDay, s.sourceError, now) },
-                fetchedAt, offline,
-                if (withData.isEmpty()) snapshots.firstNotNullOfOrNull { it?.sourceError } else null,
+                provider,
+                accounts.mapIndexed { i, a -> Member.of(i + 1, provider, a, now) },
+                age, offline,
+                usage?.sourceError ?: if (accounts.none { it.hasData }) accounts.firstNotNullOfOrNull { it.sourceError } else null,
+                usage?.history.orEmpty(),
             )
         }
     }

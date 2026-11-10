@@ -33,6 +33,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -208,7 +209,7 @@ private fun CardScreen(from: Rect?, card: Float, backdrop: Float, fixture: Boole
 /**
  * The essentials, and nothing that scrolls: each family's session and week
  * as a share of all its accounts, with what the next reset brings back and a
- * slim bar split per account; then every account's week as twisted threads.
+ * row of dots split per account; then every account's week as twisted threads.
  * The detail (pace, each account's numbers) is in the app.
  */
 @Composable
@@ -220,17 +221,20 @@ private fun Card(fixture: Boolean, busy: Boolean, onRefresh: () -> Unit, onOpenA
     val store = remember(changes) { Store(ctx) }
     val now = remember(changes, minute) { Instant.now() }
     val views = remember(changes, minute, fixture) {
-        PoolFamily.entries.map { f ->
-            Fixtures.pool(f, now).takeIf { fixture }?.let { FamilyView.of(it, now.toEpochMilli() - 120_000, false, now) }
+        UsageProvider.entries.map { f ->
+            Fixtures.provider(f, now).takeIf { fixture }?.let { FamilyView.of(f, it, now.toEpochMilli(), false, now) }
                 ?: familyView(ctx, f, now)
         }
     }
     val strands = remember(views) { strandsOf(views, now) }
-    var chart by remember { mutableStateOf(store.chartFamily) }
+    var chart by remember { mutableStateOf(store.chartProvider) }
 
-    views.forEach { v -> FamilySummary(v, now, fg) }
-    SessionGraph(views.first { it.family == chart }, now, fg) { f -> chart = f; Store(ctx).chartFamily = f }
-    Threads(strands, fg, 60.dp)
+    // While refreshing, a glint runs along every bar and thread.
+    CompositionLocalProvider(LocalSweep provides refreshSweep(busy)) {
+        views.forEach { v -> FamilySummary(v, now, fg) }
+        SessionGraph(views.first { it.family == chart }, now, fg) { f -> chart = f; Store(ctx).chartProvider = f }
+        Threads(strands, fg, 60.dp)
+    }
 
     Row(verticalAlignment = Alignment.CenterVertically) {
         Box(
@@ -263,7 +267,7 @@ private fun Card(fixture: Boolean, busy: Boolean, onRefresh: () -> Unit, onOpenA
  * like the rest of the card: no animation, no glow.
  */
 @Composable
-private fun SessionGraph(view: FamilyView, now: Instant, fg: Color, onPick: (PoolFamily) -> Unit) {
+private fun SessionGraph(view: FamilyView, now: Instant, fg: Color, onPick: (UsageProvider) -> Unit) {
     val ctx = LocalContext.current
     val chart = remember(view, now) { SessionChart.of(view.members, view.history, now) }
     val length = view.known.firstOrNull()?.sessionLength ?: Look.SESSION
@@ -410,9 +414,9 @@ private fun stepOf(points: List<ChartPoint>, at: Instant): Pair<Float, Float>? {
 
 /** Claude | Codex, a small segmented pill: the picked one lit in its family's colour. */
 @Composable
-private fun FamilyToggle(selected: PoolFamily, fg: Color, onPick: (PoolFamily) -> Unit) {
+private fun FamilyToggle(selected: UsageProvider, fg: Color, onPick: (UsageProvider) -> Unit) {
     Row(Modifier.clip(RoundedCornerShape(50)).background(fg.copy(alpha = 0.07f)).padding(2.dp).selectableGroup()) {
-        PoolFamily.entries.forEach { f ->
+        UsageProvider.entries.forEach { f ->
             val on = f == selected
             Box(
                 Modifier
@@ -428,7 +432,7 @@ private fun FamilyToggle(selected: PoolFamily, fg: Color, onPick: (PoolFamily) -
     }
 }
 
-/** One family in two columns: session and week, each a number, its comeback and a slim bar. */
+/** One family in two columns: session and week, each a number, its comeback and a row of dots. */
 @Composable
 private fun FamilySummary(view: FamilyView, now: Instant, fg: Color) {
     val headline = rememberHeadline()
@@ -453,9 +457,54 @@ private fun FamilySummary(view: FamilyView, now: Instant, fg: Color) {
                         Spacer(Modifier.width(6.dp))
                         Label(durationLabel(length), fg, 0.45f, Modifier.alignByBaseline(), size = 11.sp)
                     }
-                    SegmentBar(meter, view.family, fg, Modifier.fillMaxWidth().height(6.dp), slim = true)
+                    DotBar(meter, view.family, fg)
                     ResetLine(comebackLine(meter, now), meter.comeback != null, fg.copy(alpha = 0.55f), 12.sp)
                 }
+            }
+        }
+    }
+}
+
+/**
+ * One limit as a row of whole dots, the way the card always drew its bars:
+ * one run per account in its colour, lit for what's left (any left lights at
+ * least one dot), faint where spent, with a dot's gap between accounts. Dots
+ * are never cut, so the lit count rounds up to a whole dot. With more accounts
+ * than leave two dots and a gap each, the runs close up into one row.
+ */
+@Composable
+private fun DotBar(meter: Meter, family: UsageProvider, fg: Color) {
+    Canvas(Modifier.fillMaxWidth().height(12.dp).sweep()) {
+        val spacing = 9.dp.toPx()
+        val r = 2.6.dp.toPx()
+        val cy = size.height / 2
+        val k = meter.segments.size.coerceAtLeast(1)
+        val slots = (size.width / spacing).toInt()
+        val each = (slots - (k - 1)) / k
+        if (each < 2) {
+            // Too many accounts for a run and a gap each: one gapless row, every
+            // dot in the colour of the account its share of the row belongs to.
+            val start = (size.width - slots * spacing) / 2
+            for (d in 0 until slots) {
+                val i = (d * k / slots).coerceAtMost(k - 1)
+                val from = i * slots / k
+                val span = ((i + 1) * slots / k - from).coerceAtLeast(1)
+                val left = (meter.segments.getOrNull(i)?.left ?: 0f).coerceIn(0f, 1f)
+                val lit = if (left > 0f) kotlin.math.ceil(span * left).toInt() else 0
+                val on = Color(Render.memberColor(family, i))
+                drawCircle(if (d - from < lit) on else fg.copy(alpha = 0.13f), r, Offset(start + (d + 0.5f) * spacing, cy))
+            }
+            return@Canvas
+        }
+        val used = k * each + (k - 1)
+        val start = (size.width - used * spacing) / 2
+        meter.segments.forEachIndexed { i, seg ->
+            val left = (seg.left ?: 0f).coerceIn(0f, 1f)
+            val lit = if (left > 0f) kotlin.math.ceil(each * left).toInt() else 0
+            val on = Color(Render.memberColor(family, i))
+            for (d in 0 until each) {
+                val x = start + ((i * (each + 1) + d) + 0.5f) * spacing
+                drawCircle(if (d < lit) on else fg.copy(alpha = 0.13f), r, Offset(x, cy))
             }
         }
     }

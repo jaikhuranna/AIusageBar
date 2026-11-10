@@ -13,8 +13,7 @@ import (
 func TestDesktopClientUsesServerPairingAndBothProviders(t *testing.T) {
 	m := newTestMonitor(t)
 	m.publicURL = "https://usage.example.com"
-	m.snap = wireOf(sample(35, time.Now().Add(time.Hour)))
-	m.etag = etagOf(m.snap)
+	m.claude = []wireSnapshot{claudeWire(sample(35, time.Now().Add(time.Hour)))}
 	m.codex = &codexSource{read: func(context.Context) (snapshot, error) {
 		s := sample(72, time.Now().Add(time.Hour))
 		s.provider = "codex"

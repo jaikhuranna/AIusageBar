@@ -6,13 +6,16 @@
 // api-call route, asks Anthropic's usage endpoint on each account's behalf.
 // The server never sees an OAuth token or calls Anthropic itself; the hub does.
 //
-// Enabled accounts sorted by email fill claudeProviders in order, so the
-// order is stable across restarts and adding an account only appends.
+// Every enabled Claude account is served, sorted by email, under a stable id
+// derived from that email (accountID), so there is no limit on how many and
+// adding one never renames another.
 package bridge
 
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,23 +25,18 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 )
 
-// claudeProviders are the provider names the hub accounts map to, in order.
-// Add a name here (and to the clients) to support another account.
-var claudeProviders = []string{"claude", "claude2"}
-
-func isClaudeProvider(p string) bool {
-	for _, c := range claudeProviders {
-		if c == p {
-			return true
-		}
-	}
-	return false
+// accountID is an account's stable id: a short hash of its email, so the id
+// survives restarts and reordering without putting the address in a URL.
+func accountID(email string) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(email))))
+	return hex.EncodeToString(sum[:6])
 }
 
 const (
@@ -57,7 +55,8 @@ type hubSource struct {
 
 	mu    sync.Mutex // one refresh at a time; latecomers share its result
 	last  time.Time
-	slots []snapshot // indexed like claudeProviders
+	accts []snapshot // every enabled account, sorted by email
+	err   string     // set when the accounts could not be listed at all
 }
 
 func newHubSource(rawURL, keyFile string) (*hubSource, error) {
@@ -74,25 +73,23 @@ func newHubSource(rawURL, keyFile string) (*hubSource, error) {
 		client:  &http.Client{},
 		minAge:  hubMinAge,
 		timeout: hubTimeout,
-		slots:   make([]snapshot, len(claudeProviders)),
-	}
-	for i, p := range claudeProviders {
-		h.slots[i] = snapshot{provider: p, sourceError: "Waiting for the first hub sample."}
+		err:     "Waiting for the first hub sample.",
 	}
 	log.Printf("hub: Claude limits from %s, at most every %s", h.url, h.minAge)
 	return h, nil
 }
 
-// slot is the latest snapshot (limits only, no cost) for claudeProviders[i],
-// polling the hub first if the last attempt was more than minAge ago.
-func (h *hubSource) slot(i int) snapshot {
+// all is the latest snapshot (limits only, no cost) of every account, polling
+// the hub first if the last attempt was more than minAge ago. With no account
+// to show, it returns none and the reason.
+func (h *hubSource) all() ([]snapshot, string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.last.IsZero() || time.Since(h.last) >= h.minAge {
 		h.last = time.Now()
 		h.refreshLocked()
 	}
-	return h.slots[i]
+	return slices.Clone(h.accts), h.err
 }
 
 type hubAuthFile struct {
@@ -111,36 +108,42 @@ func (h *hubSource) refreshLocked() {
 	if err != nil {
 		// Keep the last good windows, but say they're not being updated.
 		log.Printf("hub: %v", err)
-		for i := range h.slots {
-			h.slots[i].sourceError = sentence(err)
+		for i := range h.accts {
+			h.accts[i].sourceError = sentence(err)
+		}
+		if len(h.accts) == 0 {
+			h.err = sentence(err)
 		}
 		return
 	}
-	next := make([]snapshot, len(h.slots))
+	prev := map[string]snapshot{}
+	for _, s := range h.accts {
+		prev[s.id] = s
+	}
+	next := make([]snapshot, len(accounts))
 	var wg sync.WaitGroup
-	for i, p := range claudeProviders {
-		if i >= len(accounts) {
-			next[i] = snapshot{provider: p, sourceError: fmt.Sprintf("No Claude account %d is signed in to the hub.", i+1)}
-			continue
-		}
+	for i, a := range accounts {
 		wg.Add(1)
-		go func(i int, a hubAuthFile) {
+		go func() {
 			defer wg.Done()
+			id := accountID(a.Email)
 			s, err := h.read(ctx, a)
-			s.provider, s.account = claudeProviders[i], a.Email
 			if err != nil {
-				log.Printf("hub: %s: %v", claudeProviders[i], err)
-				// Keep the previous windows only if they were this account's.
-				if prev := h.slots[i]; prev.account == a.Email {
-					s = prev
+				log.Printf("hub: account %s: %v", id, err)
+				if p, ok := prev[id]; ok {
+					s = p // keep this account's last windows
 				}
 				s.sourceError = sentence(err)
 			}
+			s.provider, s.id, s.account = "claude", id, a.Email
 			next[i] = s
-		}(i, accounts[i])
+		}()
 	}
 	wg.Wait()
-	copy(h.slots, next)
+	h.accts, h.err = next, ""
+	if len(next) == 0 {
+		h.err = "No Claude account is signed in to the hub."
+	}
 }
 
 // sentence turns an error message into a source_error clients can show.

@@ -58,21 +58,16 @@ object Widgets {
     /** A bitmap layer's budget; RemoteViews refuse very large parcels. */
     private const val MAX_LAYER_BYTES = 3_000_000f
 
-    fun look(ctx: Context, now: Instant = Instant.now(), provider: UsageProvider? = null): Look {
-        val s = Store(ctx, provider)
-        return Look.of(s.paired, s.snapshot(), s.fetchedAt, s.lastError, s.backAt, now).copy(provider = s.provider)
-    }
-
     /**
-     * The pooled ring of the family the widgets show (picking Claude 2 still
-     * pools every Claude account); null without a pool from this bridge.
+     * What the ring, matrix, dash and 1x1 show: every account of the selected
+     * provider pooled ([poolRing]), however many there are.
      */
-    fun pooledRing(ctx: Context, now: Instant = Instant.now()): Look? {
-        val family = PoolFamily.of(Store(ctx).selected)
-        val pool = PoolStore(ctx, family)
-        val stores = family.providers.map { Store(ctx, it) }
-        val fetched = stores.mapNotNull { it.snapshot()?.cacheFetchedAt?.toEpochMilli() }.minOrNull() ?: pool.fetchedAt
-        return poolRing(pool.pool(), fetched, pool.offline, stores.map { it.backAt }, now)
+    fun look(ctx: Context, now: Instant = Instant.now()): Look {
+        val s = Store(ctx)
+        val provider = s.selected
+        if (!s.paired || s.lastError == Store.ERROR_UNPAIRED) return Look(Mode.UNPAIRED, now, null, null, 0L, false, provider)
+        val view = familyView(ctx, provider, now)
+        return poolRing(s.usage()?.of(provider), provider, view.fetchedAt, view.offline, s.backAts(provider).values.toList(), now)
     }
 
     /**
@@ -82,7 +77,7 @@ object Widgets {
      */
     fun strands(ctx: Context, now: Instant = Instant.now()): List<ThreadStrand> {
         val paired = Store(ctx).paired
-        return strandsOf(PoolFamily.entries.map { f -> familyView(ctx, f, now).let { if (paired) it else it.copy(members = emptyList()) } }, now)
+        return strandsOf(UsageProvider.entries.map { f -> familyView(ctx, f, now).let { if (paired) it else it.copy(members = emptyList()) } }, now)
     }
 
     fun refreshAll(ctx: Context, only: List<UsageWidget> = ALL) {
@@ -99,7 +94,7 @@ object Widgets {
 
     fun render(ctx: Context, mgr: AppWidgetManager, id: Int, w: UsageWidget, look: Look) {
         val (wPx, hPx) = sizePx(ctx, mgr.getAppWidgetOptions(id), w.style)
-        val ring = if (w.style == Style.POOL && look.mode != Mode.UNPAIRED) pooledRing(ctx, look.now) else null
+        val ring = if (w.style == Style.POOL && look.mode != Mode.UNPAIRED) look else null
         val layers = when (w.style) {
             Style.THREAD -> Render.threads(strands(ctx, look.now), wPx, hPx)
             Style.POOL -> Render.pool(ctx, ring, look, wPx, hPx)
@@ -136,7 +131,7 @@ object Widgets {
 
     private fun describeWeeks(ctx: Context): String {
         val now = Instant.now()
-        return PoolFamily.entries.flatMap { f ->
+        return UsageProvider.entries.flatMap { f ->
             val view = familyView(ctx, f, now)
             if (view.known.isEmpty()) listOf("${f.title} unknown")
             else view.known.map { m -> "${if (view.known.size > 1) "${f.title} ${m.number}" else f.title} ${(m.week ?: m.session)?.remaining}%" }
@@ -144,7 +139,7 @@ object Widgets {
     }
 
     private fun describePool(ctx: Context, ring: Look): String {
-        val family = PoolFamily.of(Store(ctx).selected)
+        val family = Store(ctx).selected
         val n = familyView(ctx, family, ring.now).known.size
         val who = if (n > 1) "${family.title}, $n accounts pooled" else family.title
         return when (ring.mode) {
@@ -205,7 +200,7 @@ object Ticker {
             return
         }
         val now = System.currentTimeMillis()
-        if (look.ticking || Widgets.pooledRing(ctx)?.ticking == true) {
+        if (look.ticking) {
             val nextMinute = (now / 60_000L + 1) * 60_000L
             if (am.canScheduleExactAlarms()) am.setExact(AlarmManager.RTC, nextMinute, pi)
             else am.setWindow(AlarmManager.RTC, nextMinute, 30_000L, pi)

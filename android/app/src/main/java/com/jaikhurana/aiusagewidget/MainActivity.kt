@@ -124,13 +124,15 @@ private fun App(fixture: Boolean) {
     val look = remember(changes, minute) { Widgets.look(ctx) }
     val now = remember(changes, minute) { Instant.now() }
     val views = remember(changes, minute, fixture) {
-        PoolFamily.entries.map { f ->
-            Fixtures.pool(f, now).takeIf { fixture }?.let { FamilyView.of(it, now.toEpochMilli() - 120_000, false, now) }
+        UsageProvider.entries.map { f ->
+            Fixtures.provider(f, now).takeIf { fixture }?.let { FamilyView.of(f, it, now.toEpochMilli(), false, now) }
                 ?: familyView(ctx, f, now)
         }
     }
     val fg = colorResource(R.color.widget_elements)
     var settings by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
 
     AppTheme(Color(Render.accent(look))) {
         Column(
@@ -141,7 +143,10 @@ private fun App(fixture: Boolean) {
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Header(store, fg, onRefresh = { Sync.run(ctx, manual = true, force = true) }, onSettings = { settings = true })
+            Header(store, fg, busy, onRefresh = {
+                busy = true
+                scope.launch { try { Sync.run(ctx, manual = true, force = true) } finally { busy = false } }
+            }, onSettings = { settings = true })
             if (look.mode == Mode.UNPAIRED && !fixture) {
                 Panel {
                     if (store.lastError == Store.ERROR_UNPAIRED) {
@@ -156,7 +161,10 @@ private fun App(fixture: Boolean) {
                     if (view.known.isEmpty()) {
                         Panel { Text(view.error ?: "No numbers from the desktop yet.", fg.copy(alpha = 0.6f), TextStyle(fontSize = 14.sp, lineHeight = 20.sp)) }
                     } else {
-                        Limit.entries.forEach { MeterCard(view, it, now, fg) }
+                        // While refreshing, a glint runs along every bar.
+                        CompositionLocalProvider(LocalSweep provides refreshSweep(busy)) {
+                            Limit.entries.forEach { MeterCard(view, it, now, fg) }
+                        }
                     }
                 }
                 Spacer(Modifier.height(12.dp))
@@ -168,18 +176,13 @@ private fun App(fixture: Boolean) {
 
 /** The title, and two quiet round buttons: refresh, and the settings sheet. */
 @Composable
-private fun Header(store: Store, fg: Color, onRefresh: suspend () -> Unit, onSettings: () -> Unit) {
-    val scope = rememberCoroutineScope()
-    var busy by remember { mutableStateOf(false) }
+private fun Header(store: Store, fg: Color, busy: Boolean, onRefresh: () -> Unit, onSettings: () -> Unit) {
     Row(Modifier.fillMaxWidth().padding(start = 8.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Label("AI USAGE", fg, 0.95f, size = 15.sp)
             Label(store.host?.let { "FROM ${it.uppercase()}" } ?: "NOT PAIRED", fg, 0.4f, size = 10.sp)
         }
-        if (store.paired) RoundButton("Refresh", fg, enabled = !busy, onClick = {
-            busy = true
-            scope.launch { onRefresh(); busy = false }
-        }) { c -> ResetArrow(c, 20.dp) }
+        if (store.paired) RoundButton("Refresh", fg, enabled = !busy, onClick = onRefresh) { c -> ResetArrow(c, 20.dp) }
         RoundButton("Settings", fg, onClick = onSettings) { c ->
             // Three dots, the dot-matrix's smallest word.
             Canvas(Modifier.size(20.dp)) {
@@ -242,7 +245,7 @@ private fun Settings(store: Store, fg: Color, onDismiss: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Label("WIDGETS SHOW", fg, 0.9f)
-            Text("The 1×1 pools every account of the family; the others draw the one you pick.", fg.copy(alpha = 0.55f), TextStyle(fontSize = 13.sp, lineHeight = 18.sp))
+            Text("Every widget pools all of a provider's accounts, however many there are. Pick the provider.", fg.copy(alpha = 0.55f), TextStyle(fontSize = 13.sp, lineHeight = 18.sp))
             Row(Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 UsageProvider.entries.forEach { p ->
                     val selected = p == store.selected

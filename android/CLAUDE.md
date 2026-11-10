@@ -18,28 +18,24 @@ reset countdown). No widget faces in the app. Pairing, "Widgets show"
 (which provider the widgets draw) and adding widgets sit in a bottom sheet
 behind the header's "•••" button. The widget tap card is the short version
 (below). Codex uses a green accent; Claude
-uses orange; Claude 2 (the second hub account, `UsageProvider.CLAUDE2`) a tan
-sibling of the orange (`Render.CLAUDE2`, `#BF8B5A`), so both read as Claude.
-When the bridge reports the account email (`account`), the app shows it under
+uses orange; its further accounts take a tan sibling (`Render.TAN`,
+`#BF8B5A`) and more shades (`Render.memberColor`), so all read as Claude.
+When the bridge reports the account email (`label`), the app shows it under
 the provider name, elided in the middle when long. `window_minutes` controls window
 labels, pace and timer fractions. An unreported window stays unknown.
-Every sync fetches every provider in parallel into separate caches
-(`Store(ctx, provider)`, keys suffixed `_claude` / `_claude2` / `_codex`), so switching is
-only a redraw: never gate it on a refresh, and never clear a cache on switch.
+Every sync is **one** `GET /v2/usage?history=12` (every provider and account,
+with 12 hours of history for the card's graph) into one cache (`Store`, key
+`usage`), so switching provider is only a redraw: never gate it on a refresh.
 
-## Pools (`GET /pool?family=claude|codex`)
+## Providers and accounts (`GET /v2/usage`)
 
-A family is every account whose limits pool together (`PoolFamily`): Claude is
-the hub's 1..N accounts, Codex a pool of one. Each sync fetches both families
-beside `/usage` into `PoolStore` (keys `pool_claude` / `pool_codex`). The wire
-contract is in the root README, "Pooled limits (`/pool`)". The members and
-sums drive the limit cards. Recorded five-hour history drives the tap card's
-session graph; weekly projection and burn figures are not drawn.
+A provider (`UsageProvider`: Claude, Codex) has any number of accounts
+(`Account`, keyed by the bridge's stable `id`); nothing in the app names one or
+assumes how many. The wire contract is in the root README, "Endpoints".
 
 - **`FamilyView`** (`Family.kt`, built by `familyView` in `Store.kt`) is what
-  the app and card draw: the family's accounts as `Member`s, numbered from 1.
-  From `/pool` when the bridge has it, else from the family's `/usage`
-  snapshots. Its age is the oldest snapshot's `cache_fetched_at`.
+  the app and card draw: a provider's accounts as `Member`s, numbered from 1.
+  Its age is the oldest account's `cache_fetched_at`.
 - **`Meter.of(members, limit, now)`** is one limit across a family, pure and
   tested (`FamilyTest`): `left` is Σ remaining ÷ accounts (45% and 82% → 64%);
   `comeback` is the soonest reset that gives anything back, summing accounts
@@ -48,15 +44,17 @@ session graph; weekly projection and burn figures are not drawn.
   points behind is "Ahead of pace", more than 5 ahead "Under pace"; none in a
   window's first 10 min or when the family is out). `segmentSpans` lays out
   the equal segments.
-- **The 1x1** (`Style.POOL`) is the original ring face (`RingFace`), drawn from
-  a pooled `Look` (`poolRing` in `Pool.kt`): the ring is what every account
-  together can spend now (Σ each account's tighter window ÷ capacity), the pie
-  the pooled week. Every week out → WEEK_OUT; nothing spendable → SESSION_OUT
-  counting to the first comeback; a family account's `backAt` within the hour
-  with the pool half full → GO. No accounts or no data → "…". A sliver never
+- **Every face pools** (`Widgets.look` → `poolRing` in `Pool.kt`): the 1x1,
+  ring, matrix and dash all draw the selected provider's accounts together.
+  The session is what every account together can spend now (Σ each account's
+  tighter window ÷ capacity), the week the pooled week. Every week out →
+  WEEK_OUT; nothing spendable → SESSION_OUT counting to the first comeback; an
+  account's comeback (`Store.backAts`, per account id) within the hour with
+  the pool half full → GO. No accounts or no data → "…". A sliver never
   rounds to an empty ring, nor almost-full to a closed one.
 - **The tap card** (`CardActivity`) never scrolls: per family two columns
-  (5h and 7d: big %, a slim per-account bar whose spent stretch is a row of dots like the app's bars, the comeback line), then a compact
+  (5h and 7d: big %, a row of whole dots split per account like the old card's bars,
+  closing up into one gapless row when the accounts outnumber the room, the comeback line), then a compact
   five-hour history graph with a remembered Claude | Codex toggle, then every
   account's week as threads ("7D · ALL"), then Refresh / Open app. The graph
   uses a coloured pooled line (0–100%, matching the headline), gradient fill,
@@ -64,15 +62,14 @@ session graph; weekly projection and burn figures are not drawn.
   has an account-coloured notch and time, plus its "+N%" gain where space
   permits. Future steps assume no additional spending. Long recording gaps
   stay blank, and the line is cropped to the last 12 hours.
-- **Older bridges answer 404**: `PoolStore` is cleared, the 1x1 draws the
-  selected provider's own ring, and the app and card build each family from
-  its providers' snapshots instead.
+- **A server without `/v2/usage` answers 404**, which the app treats as
+  offline. Update the server; there is no fallback to the old routes.
 
 ## The five widgets
 
 | Widget | Size | Look |
 | --- | --- | --- |
-| Pool | 1x1 | The original ring, for every account of the selected family pooled: spendable now as the ring, the pooled week as the pie. Without `/pool`, the selected provider's own ring. |
+| Pool | 1x1 | The original ring, for every account of the selected provider pooled: spendable now as the ring, the pooled week as the pie. |
 | Claude ring, large | 2x2 | Round face. Weekly left is the pie in the middle, the 5h session is the ring around it. All Claude orange. |
 | Claude matrix | 2x2 | An LED dot panel: the session's % left set in type in a window cut out of the dots, small dot labels (5h reset in the corner), the week as a dot bar. |
 | Claude dash | 4x2 | The most urgent number on the left; both windows on the right as dot bars with a "time left" tick, reset times, and a pace estimate ("LASTS" / "EMPTY IN ~1H"). |
@@ -83,7 +80,11 @@ only draw each account's week (unknown or out is all faint), dimmed when
 that family is stale. The card draws them `fancy`: a deeper twist, a fine ghost
 for the used stretch (with a gap cut only as wide as itself), a bead where
 bright meets faint, and strokes about 25% thinner than the earlier card.
-The weekly threads and session graph are static, with no glow or reveal.
+The weekly threads and session graph are static, with no glow or reveal. The
+one motion is the refresh glint (`Sweep.kt`): while the card or the app is
+refreshing, a soft white band crosses every bar and thread in one wave,
+left to right by screen position, painted SrcAtop so only the lines light.
+It fades in and out, and is off when system animations are.
 Crossings alternate over and under: each slice of
 `ThreadFace` draws the lower thread, clears a gap around the upper one, then
 draws the upper one, clipped on whole pixels so slices tile without seams.
@@ -110,22 +111,22 @@ States, shared by the ring, matrix and dash (`Mode` in `Look.kt`, highest priori
 - `app/` — the only module. Package `com.jaikhurana.aiusagewidget`, minSdk 31.
   - `Model.kt`, `Plan.kt`, `Format.kt` — **copied from the watch app** in `../wearos/`
     (wire format, cadence and comeback rules, time text). Keep them in step with the
-    watch app when the bridge contract changes (the `account` field and the
-    `CLAUDE2` enum entry are copied to the watch and `../ios/Core/Model.swift`;
-    the watch's own UI stays Claude/Codex).
-  - `Bridge.kt` — the watch's client minus `/events`, plus `/pool` (404 → `NotFound`).
-  - `Pool.kt` — `/pool` parsing and `poolRing` (the pooled 1x1's `Look`).
-    Unit-tested in `PoolTest`. Android only so far; the watch and `../ios/`
-    don't read `/pool` yet.
+    watch app when the bridge contract changes. `Model.kt` also holds the
+    `/v2/usage` types (`Usage`, `ProviderUsage`, `Account`, `parseUsage`);
+    the watch and `../ios/` still read the legacy `/usage` and have their own
+    `CLAUDE2`, which Android no longer has.
+  - `Bridge.kt` — the watch's client minus `/events`, reading `/v2/usage`.
+  - `Pool.kt` — `poolRing`, the pooled `Look` every face draws. Unit-tested in
+    `PoolTest` with the `/v2/usage` parser.
   - `SessionChart.kt` — pure five-hour chart logic: pooled history, recorded
     reset markers, future reset steps and label placement. Tested in
     `SessionChartTest`; older bridges fall back to pooled history and
     inferred reset jumps.
   - `Family.kt` — `Member`, `FamilyView`, `Meter` (left, comeback, pace,
     segments) and `segmentSpans`. Pure; unit-tested in `FamilyTest`.
-  - `Store.kt`, `Sync.kt` — one cache per provider and one per family
-    (`PoolStore`), one fetcher that asks for all of them at once, WorkManager one-shot jobs on the soonest of the
-    providers' `Plan.nextCheck`.
+  - `Store.kt`, `Sync.kt` — one cache for the whole `/v2/usage` answer, one
+    fetcher making one request, WorkManager one-shot jobs on the soonest of
+    every account's `Plan.nextCheck`.
   - `Look.kt` — the pure state: mode, stale, countdown, pace. Unit-tested.
     `../ios/Core/` ports this and the other pure files (Model, Plan, Format,
     DotFont), and `../ios/Shared/Faces.swift` ports `Render.kt`. A rule or face
@@ -247,6 +248,16 @@ Widget-picker previews for the matrix, dash and threads
   Anthropic directly (the bridge is the only source), only use `resets_at` for
   reset times, send the token as `Authorization: Bearer`, and show the data's
   age.
+- **A phone paired through the public URL has no LAN fallback.** `lanUrl` is
+  saved only when pairing happens on the LAN (`Pairing.kt`). Off the tailnet,
+  Tailscale Funnel can take 3–15 s per TLS handshake. Before 0.12.0 each sync
+  opened 5 requests at once (3 `/usage`, 2 `/pool`), which could all exceed
+  `connectTimeout` (15 s) and fail together, so the card kept old data ("2H
+  AGO") while the server was healthy. The tell was bursts of 5 `TLS handshake
+  error ... EOF` in `journalctl -u tailscaled`. Since 0.12.0 a sync is one
+  request, so one handshake. Still to do: find the bridge over mDNS when the
+  tunnel fails. On the phone, running Tailscale or re-pairing on the LAN also
+  helps.
 - **No notifications.** The bridge's alert events are the watch's job; two
   devices buzzing for one crossing is noise.
 - The "time left" tick and the pace estimate infer a window's start from its

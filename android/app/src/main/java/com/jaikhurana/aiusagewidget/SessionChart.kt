@@ -5,9 +5,9 @@ import java.time.Instant
 import kotlin.math.abs
 
 /**
- * One `/pool` history sample's five-hour numbers: the family's pooled sum and,
- * from bridges that record them, each account's own left and window reset,
- * keyed by provider (`claude`, `claude2`, `codex`).
+ * One recorded history sample's five-hour numbers: the provider's pooled
+ * share (0-100) and each account's own left and window reset, keyed by
+ * account id. An unused window has no reset time.
  */
 data class SessionSample(val t: Instant, val pooled: Double, val left: Map<String, Double> = emptyMap(), val resetsAt: Map<String, Instant> = emptyMap())
 
@@ -71,12 +71,12 @@ data class SessionChart(
             val known = members.withIndex().filter { it.value.session != null }
             val n = known.size.coerceAtLeast(1)
 
-            // A sample as a share of the family: each account's own number when all
-            // are recorded, else the pooled sum (older bridges).
+            // A sample as a share of the provider: each account's own number when
+            // all are recorded, else the pooled share.
             fun share(s: SessionSample): Float {
-                val each = known.map { s.left[it.value.provider] }
-                val sum = if (each.isNotEmpty() && each.all { it != null }) each.sumOf { it!! } else s.pooled
-                return (sum / n / 100).toFloat().coerceIn(0f, 1f)
+                val each = known.map { s.left[it.value.id] }
+                val pct = if (each.isNotEmpty() && each.all { it != null }) each.sumOf { it!! } / n else s.pooled
+                return (pct / 100).toFloat().coerceIn(0f, 1f)
             }
             val raw = shown.map { Raw(it.t, share(it), it) } +
                 (if (known.isEmpty()) emptyList() else listOf(Raw(now, (known.sumOf { it.value.session!!.remaining }.toFloat() / n / 100).coerceIn(0f, 1f), null)))
@@ -90,8 +90,8 @@ data class SessionChart(
                 val steps = a.sample?.takeIf { it.resetsAt.isNotEmpty() }?.let { s ->
                     // Each account's recorded reset since [a], giving back what it had spent.
                     known.mapNotNull { (i, m) ->
-                        val at = s.resetsAt[m.provider]?.takeIf { it.isAfter(a.t) && !it.isAfter(b.t) } ?: return@mapNotNull null
-                        ResetMark(at, i, false, ((100 - (s.left[m.provider] ?: 100.0)) / n / 100).toFloat().coerceAtLeast(0f))
+                        val at = s.resetsAt[m.id]?.takeIf { it.isAfter(a.t) && !it.isAfter(b.t) } ?: return@mapNotNull null
+                        ResetMark(at, i, false, ((100 - (s.left[m.id] ?: 100.0)) / n / 100).toFloat().coerceAtLeast(0f))
                     }.sortedBy { it.at }
                 } ?: if (b.left - a.left >= JUMP / n / 100) listOf(ResetMark(b.t, if (n == 1) known.firstOrNull()?.index ?: 0 else UNKNOWN, false, b.left - a.left)) else emptyList()
                 marks += steps

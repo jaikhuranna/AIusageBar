@@ -124,30 +124,33 @@ class FamilyTest {
 
     // --- building a family -------------------------------------------------------
 
-    @Test fun aPoolNumbersItsMembersInOrder() {
-        val pool = Pool(
-            PoolFamily.CLAUDE, 2, 200, 0.0, 0.0, 0.0,
+    @Test fun aProviderNumbersItsAccountsInOrder() {
+        val usage = ProviderUsage(
+            UsageProvider.CLAUDE, null,
             listOf(
-                PoolMember("claude", "a@x.com", LimitWindow(30, 70, m(60), 300), LimitWindow(40, 60, m(3000), 10080), null),
-                PoolMember("claude2", null, LimitWindow(50, 50, now.minusSeconds(5), 300), null, "hub read failed"),
+                Account("id1", "a@x.com", LimitWindow(30, 70, m(60), 300), LimitWindow(40, 60, m(3000), 10080), cacheFetchedAt = now.minusSeconds(90)),
+                Account("id2", null, LimitWindow(50, 50, now.minusSeconds(5), 300), null, "hub read failed", now.minusSeconds(30)),
+                Account("id3", "c@x.com", LimitWindow(10, 90, m(60), 300), null),
             ),
-            now, null,
         )
-        val v = FamilyView.of(pool, 0L, false, now)
-        assertEquals(listOf(1, 2), v.members.map { it.number })
+        val v = FamilyView.of(UsageProvider.CLAUDE, usage, 0L, false, now)
+        assertEquals(listOf(1, 2, 3), v.members.map { it.number })
+        assertEquals(listOf("id1", "id2", "id3"), v.members.map { it.id })
         assertEquals("a@x.com", v.members[0].name)
-        assertEquals("Claude 2", v.members[1].name)
+        assertEquals("Claude", v.members[1].name)
         assertEquals("hub read failed", v.members[1].error)
         assertEquals("a reset that passed offline is full", 100, v.members[1].session!!.remaining)
+        assertEquals("the oldest account dates the view", now.minusSeconds(90).toEpochMilli(), v.fetchedAt)
+        assertNull(v.error)
     }
 
-    @Test fun withoutAPoolTheSnapshotsMakeTheFamily() {
-        fun snap(p: UsageProvider, w: LimitWindow?, err: String? = null) = Snapshot(w, w, 0.0, 0.0, 0.0, "h", provider = p, sourceError = err)
-        val v = FamilyView.of(PoolFamily.CLAUDE, listOf(snap(UsageProvider.CLAUDE, LimitWindow(20, 80, m(60))), snap(UsageProvider.CLAUDE2, null, "not signed in")), 0L, false, now)
-        assertEquals(1, v.members.size)
-        assertNull(v.error)
-        val none = FamilyView.of(PoolFamily.CLAUDE, listOf(null, snap(UsageProvider.CLAUDE2, null, "not signed in")), 0L, false, now)
+    @Test fun noAccountsCarriesTheReason() {
+        val none = FamilyView.of(UsageProvider.CLAUDE, ProviderUsage(UsageProvider.CLAUDE, "No Claude account is signed in to the hub.", emptyList()), 7L, false, now)
         assertTrue(none.members.isEmpty())
-        assertEquals("not signed in", none.error)
+        assertEquals("No Claude account is signed in to the hub.", none.error)
+        assertEquals(7L, none.fetchedAt)
+        val failing = FamilyView.of(UsageProvider.CODEX, ProviderUsage(UsageProvider.CODEX, null, listOf(Account("local", null, null, null, "Sign in on the desktop"))), 0L, false, now)
+        assertEquals("Sign in on the desktop", failing.error)
+        assertTrue(failing.known.isEmpty())
     }
 }

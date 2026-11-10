@@ -16,6 +16,12 @@ func sample(util int, resetsAt time.Time) snapshot {
 	return snapshot{fiveHour: &limitWindow{Utilization: util, ResetsAt: resetsAt.UTC().Format(time.RFC3339)}}
 }
 
+// claudeWire is s as the local Claude account.
+func claudeWire(s snapshot) wireSnapshot {
+	s.provider, s.id = "claude", localID
+	return wireOf(s)
+}
+
 func evaluate(m *monitor, s snapshot) []event {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -227,6 +233,23 @@ func TestParseThresholds(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("got %v want %v", got, want)
 		}
+	}
+}
+
+// Codex reports an unused five-hour window as resetting five hours from now,
+// so its reset time moves every sample. That is not a rollover.
+func TestSlidingUntouchedWindowIsNotARollover(t *testing.T) {
+	m := newTestMonitor(t)
+	start := time.Now().Add(5 * time.Hour)
+	for i := range 5 {
+		if got := evaluate(m, sample(0, start.Add(time.Duration(i)*time.Minute))); len(got) != 0 {
+			t.Fatalf("sample %d fired %+v", i, got)
+		}
+	}
+	// Once the stored reset time is behind us, a new one is a real reset.
+	m.st.LastReset["claude/local:five_hour"] = time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
+	if got := evaluate(m, sample(0, start)); len(got) != 1 || got[0].Kind != "window_reset" {
+		t.Fatalf("real reset: %+v", got)
 	}
 }
 

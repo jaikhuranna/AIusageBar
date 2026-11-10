@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 const (
@@ -30,7 +31,10 @@ type eventSnap struct {
 }
 
 type event struct {
-	Provider  string    `json:"provider,omitempty"`
+	Provider string `json:"provider,omitempty"`
+	// Account is the account id (see accountID). Events from before account
+	// ids have none, and claude2's carry Provider "claude2".
+	Account   string    `json:"account,omitempty"`
 	ID        string    `json:"id"`
 	DedupeKey string    `json:"dedupe_key"`
 	Kind      string    `json:"kind"` // threshold_crossed | window_reset
@@ -45,8 +49,9 @@ type state struct {
 	NextEvent int      `json:"next_event"`
 	Events    []event  `json:"events"`
 	Devices   []device `json:"devices"`
-	// Fired maps "<window>:<threshold>" to the resets_at of the window instance
-	// it fired for. A different resets_at means a new window, which re-arms.
+	// Fired maps "<provider>/<account>:<window>:<threshold>" to the resets_at
+	// of the window instance it fired for. A different resets_at means a new
+	// window, which re-arms.
 	Fired map[string]string `json:"fired"`
 	// LastReset maps a window to the resets_at last seen, so a change is a reset.
 	LastReset map[string]string `json:"last_reset"`
@@ -104,6 +109,24 @@ func (s *state) save() error {
 		return err
 	}
 	return os.Rename(tmp, s.path)
+}
+
+// adopt moves the window keys that start with the legacy prefix (from before
+// accounts had ids: "", "claude2:" or "codex:") to the new one, so an upgrade
+// neither re-fires a crossed threshold nor reports a fake reset.
+func (s *state) adopt(legacy, prefix string) {
+	for _, m := range []map[string]string{s.Fired, s.LastReset} {
+		for k, v := range m {
+			rest, ok := strings.CutPrefix(k, legacy)
+			if !ok || !(strings.HasPrefix(rest, "five_hour") || strings.HasPrefix(rest, "seven_day")) {
+				continue
+			}
+			if _, taken := m[prefix+rest]; !taken {
+				m[prefix+rest] = v
+			}
+			delete(m, k)
+		}
+	}
 }
 
 func (s *state) appendEvent(e event) event {

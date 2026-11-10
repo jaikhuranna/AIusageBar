@@ -25,7 +25,7 @@ func Run(ctx context.Context, args []string) error {
 	share := f.String("share", "", "origins allowed to read public limits, comma separated, or *")
 	codexBin := f.String("codex", "", "path to the official Codex CLI")
 	claudeBin := f.String("claude", "", "path to the official Claude CLI")
-	hubURL := f.String("cliproxy-url", "", "CLIProxyAPI hub URL; Claude limits come from its accounts (claude, claude2) instead of ~/.claude.json")
+	hubURL := f.String("cliproxy-url", "", "CLIProxyAPI hub URL; Claude limits come from its accounts instead of ~/.claude.json")
 	hubKeyFile := f.String("cliproxy-key-file", "", "env-style file holding the hub's CPA_MGMT_KEY line; required with -cliproxy-url")
 	if err := f.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {

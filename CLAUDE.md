@@ -15,23 +15,30 @@ the Android, Wear OS and iOS clients. Closing a client must never stop the serve
 - `internal/bridge/` — server implementation and its tests:
   - `sources.go` — Claude cache/transcript readers, pricing, collected snapshot.
   - `codex.go` — official CLI app-server quota reader; no inference.
-  - `hub.go` — optional CLIProxyAPI hub source (`-cliproxy-url`): per-account Claude limits for `claude`/`claude2`.
-  - `pool.go` — `/pool`: pooled limit across a family's accounts (totals, burn,
-    7-day projection with reset step-ups) and its persisted history.
+  - `hub.go` — optional CLIProxyAPI hub source (`-cliproxy-url`): every Claude
+    account's limits, any number, each under a stable `accountID` (hash of the email).
+  - `v2.go` — `GET /v2/usage` (every provider and account in one answer, optional
+    `?history=`) and `GET /v2/events`. The API clients should use.
+  - `legacy.go` — the deprecated schema-1 `?provider=claude|claude2|…|codex`
+    lookups behind `/usage`, `/events`, `/share`. Nothing new goes there.
+  - `pool.go` — pooled totals per provider and their persisted history.
   - `monitor.go` — one sampler, cached snapshots and the alert state machine.
-  - `server.go` — `/usage`, `/pool`, `/events`, `/pair`, `/healthz`, opt-in `/share`.
+  - `server.go` — the mux: `/v2/usage`, `/v2/events`, `/pair`, `/healthz`,
+    opt-in `/share`, and the legacy `/usage`, `/events`.
   - `control.go`, `pair.go` — local socket minting for `aiusage-server -pair`.
   - `state.go` — existing `$XDG_STATE_HOME/aiusagebar/state.json` (0600).
   - `refresh.go`, `mdns.go` — source refresh and LAN discovery.
-- `internal/protocol/` — shared wire types (`usage.go` snapshot, `pool.go` `/pool`); no server or GUI dependencies.
+- `internal/protocol/` — shared wire types (`v2.go` for `/v2/usage`, `usage.go`
+  the legacy snapshot, `pool.go` the stored history sample); no server or GUI dependencies.
 - `internal/client/` — HTTP client, provider caches, one-time-code pairing,
   private tray config. Never reads provider/server files or starts their CLIs.
 - `internal/tray/`, root `main.go` — Linux tray renderer and client flags.
   The tray stores only its device token/settings in the user config directory.
   `format.go` holds every label, menu line and the icon as pure, tested
-  functions; `tray.go` only wires them to systray. It polls all three
-  providers (`claude`, `claude2`, `codex`); the saved choice (`pool` or one
-  provider, `client.Pool`/`ValidChoice`) only picks what the panel label shows.
+  functions; `tray.go` only wires them to systray. It still reads the
+  deprecated `/usage` per account (`claude`, `claude2`, `codex`; a third Claude
+  account isn't shown); moving it to `/v2/usage` is to do. The saved choice
+  (`pool` or one provider, `client.Pool`/`ValidChoice`) only picks what the panel label shows.
 - `deploy/aiusage-server.service` — independent user service example.
 - `aiusagebar.desktop` — tray-only desktop autostart entry.
 - `scripts/setup-tunnel.sh` — independent Cloudflare tunnel/server services.
@@ -81,23 +88,28 @@ When the deployment changes (URL, tunnel, flags, how it starts), update
   never imports the tray. The tray imports the client/protocol packages only,
   reads no server state and calls no provider CLIs. Keep pairing codes local to
   the server; a tray is an ordinary paired HTTP client.
-- **Provider selection is additive.** `/usage`, `/events` and `/share` accept
-  `provider=claude|claude2|codex`; omitted means Claude. Keep caches, ETags, alert
-  arming and client comeback state isolated. Codex and `claude2` costs are
-  unavailable (transcripts are pooled; the cost stays on `claude`).
-  `claude2` exists only in hub mode (`claude2` without a hub is a `source_error`);
-  more accounts mean one more name in `claudeProviders` (`hub.go`).
+- **Providers are services, accounts are open-ended.** A provider (`claude`,
+  `codex`) has any number of accounts. Never add per-account names (no
+  `claude3`); a new account is just one more entry in `/v2/usage`'s
+  `accounts`. Account ids are stable (`accountID` in `hub.go`; `local` for an
+  account read from this machine). Alert state is keyed
+  `<provider>/<account>:<window>`; `state.adopt` moves the old `five_hour`,
+  `claude2:…`, `codex:…` keys once on upgrade, so nothing re-fires.
   Honor `window_minutes`, `source_error` and `cache_fetched_at` on every client.
-- **`/pool` is a family view, not a provider.** `family=claude|codex`; Claude is
-  every hub account (just `claude` without a hub), Codex a pool of one. Math is
-  in account-percent (one account = 100) and lives in pure functions in
-  `pool.go` (`buildPool`, `projectPool`, `poolBurn`) so it tests without a
-  clock. History is appended by the poll loop and by `/pool` itself, never
-  denser than 5 min, 14-day retention, in
-  `$XDG_STATE_HOME/aiusagebar/pool-history-<family>.jsonl` (0600). Accounts
-  with no data are left out (`accounts: 0` + `source_error` when none have any).
-  Its ETag hashes inputs plus a 15-minute bucket, never the body (the projection
-  is re-anchored at every request).
+- **One request per client refresh.** `GET /v2/usage` answers every provider
+  and account; its `pool` is a share (0–100) of all the provider's accounts.
+  History rides along only with `?history=<hours>`. Its ETag hashes every
+  account plus the history's span. Clients should not need a second call;
+  each one over a slow tunnel costs a TLS handshake (the phone once timed out
+  making five at once). `/pool` is gone; its projection and burn figures were
+  never drawn.
+- **Legacy routes are frozen.** `/usage?provider=`, `/events?provider=` and
+  `/share` stay for the watch, iOS and the tray until they move to `/v2`.
+  `claudeN` there is account N in email order. Don't extend them.
+- **An unused window's reset moves with the clock** (Codex reports "five hours
+  from now" until it's used). That is not a rollover: `evaluateLocked` only
+  counts a moved reset when the window is used or the old reset has passed, and
+  history doesn't record the reset time of an unused window.
 - **Data sources are read-only and local.** Never write to `~/.claude.json` or
   the transcript files; they belong to Claude Code. To get fresher limits,
   `internal/bridge/refresh.go` runs the official CLI's local `/usage` command, which makes
@@ -109,7 +121,7 @@ When the deployment changes (URL, tunnel, flags, how it starts), update
   The server still never calls Anthropic or holds an OAuth token: the *hub*
   calls Anthropic's usage endpoint on each account's token. The management key
   is read from the key file on each poll and never logged or put in an error.
-- **`GET /usage` is the refresh.** A stale cache (older than
+- **`GET /v2/usage` is the refresh** (and the legacy `GET /usage`). A stale cache (older than
   `-refresh-min-age`, default 1m) is refreshed before the answer, at most once
   per that interval, with concurrent requests sharing it. Don't add a separate
   refresh endpoint; clients shouldn't need to know.
@@ -129,7 +141,7 @@ When the deployment changes (URL, tunnel, flags, how it starts), update
   and hysteresis in `evaluateLocked` and nowhere else, or one crossing turns
   into two notifications that disagree.
 - **One sampler.** Adding a second caller of `gather()` means walking every
-  transcript twice. Server handlers read `monitor.latest()`; clients use the HTTP API. The one
+  transcript twice. Server handlers read the monitor's cached accounts (`claudeAccounts`, `codexAccount`); clients use the HTTP API. The one
   exception is `freshen()`, which resamples once right after a refresh so the
   waiting client gets the new numbers.
 - **The ETag excludes `generated_at` and `resets_in_sec`** on purpose, so an

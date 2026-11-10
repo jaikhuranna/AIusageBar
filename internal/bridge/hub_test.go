@@ -72,23 +72,29 @@ func usageBody(five, week float64, reset string) string {
 
 func jsonNum(f float64) string { b, _ := json.Marshal(f); return string(b) }
 
-func TestHubMapsAccountsSortedByEmail(t *testing.T) {
+func TestHubServesEveryAccountSortedByEmail(t *testing.T) {
 	f := &fakeHub{
 		files: []hubAuthFile{
 			{ID: "3", AuthIndex: "c", Provider: "codex", Email: "aaa@x.com"},
 			{ID: "2", AuthIndex: "b", Provider: "claude", Email: "zed@x.com"},
 			{ID: "4", AuthIndex: "d", Provider: "claude", Email: "off@x.com", Disabled: true},
 			{ID: "1", AuthIndex: "a", Provider: "claude", Email: "Amy@x.com"},
+			{ID: "5", AuthIndex: "e", Provider: "claude", Email: "mid@x.com"},
 		},
 		usage: map[string]string{
 			"a": usageBody(42.4, 10, "2026-11-01T12:00:00.3Z"),
 			"b": `{"five_hour":{"utilization":7,"resets_at":null}}`,
+			"e": usageBody(1, 2, "2026-11-01T12:00:00Z"),
 		},
 	}
 	h := f.start(t)
 
-	first, second := h.slot(0), h.slot(1)
-	if first.provider != "claude" || first.account != "Amy@x.com" || first.sourceError != "" {
+	accts, err := h.all()
+	if err != "" || len(accts) != 3 {
+		t.Fatalf("got %d accounts, err %q", len(accts), err)
+	}
+	first, third := accts[0], accts[2]
+	if first.provider != "claude" || first.account != "Amy@x.com" || first.id != accountID("amy@x.com") || first.sourceError != "" {
 		t.Fatalf("first = %+v", first)
 	}
 	if first.fiveHour.Utilization != 42 || first.sevenDay.Utilization != 10 {
@@ -100,11 +106,14 @@ func TestHubMapsAccountsSortedByEmail(t *testing.T) {
 	if first.cacheFetchedAt.IsZero() {
 		t.Error("cacheFetchedAt not set")
 	}
-	if second.provider != "claude2" || second.account != "zed@x.com" || second.sourceError != "" {
-		t.Fatalf("second = %+v", second)
+	if accts[1].account != "mid@x.com" || third.account != "zed@x.com" || third.sourceError != "" {
+		t.Fatalf("order = %s, %s", accts[1].account, third.account)
 	}
-	if second.sevenDay != nil || second.fiveHour.Utilization != 7 || second.fiveHour.ResetsAt != "" {
-		t.Errorf("optional windows mishandled: %+v", second)
+	if third.sevenDay != nil || third.fiveHour.Utilization != 7 || third.fiveHour.ResetsAt != "" {
+		t.Errorf("optional windows mishandled: %+v", third)
+	}
+	if len(first.id) != 12 || first.id == third.id {
+		t.Errorf("ids %q %q", first.id, third.id)
 	}
 }
 
@@ -114,31 +123,24 @@ func TestHubPollsAtMostEveryFiveMinutes(t *testing.T) {
 		usage: map[string]string{"a": usageBody(1, 2, "2026-11-01T12:00:00Z")},
 	}
 	h := f.start(t)
-	h.slot(0)
-	h.slot(1)
-	h.slot(0)
+	h.all()
+	h.all()
+	h.all()
 	if n := f.calls.Load(); n != 2 { // auth-files + one api-call, once
 		t.Fatalf("hub called %d times, want 2", n)
 	}
 	h.last = time.Now().Add(-hubMinAge - time.Second)
-	h.slot(0)
+	h.all()
 	if n := f.calls.Load(); n != 4 {
 		t.Fatalf("hub called %d times after the interval, want 4", n)
 	}
 }
 
-func TestHubMissingSecondAccountIsASourceError(t *testing.T) {
-	f := &fakeHub{
-		files: []hubAuthFile{{ID: "1", AuthIndex: "a", Provider: "claude", Email: "a@x.com"}},
-		usage: map[string]string{"a": usageBody(1, 2, "2026-11-01T12:00:00Z")},
-	}
-	h := f.start(t)
-	if s := h.slot(0); s.sourceError != "" {
-		t.Errorf("first account errored: %q", s.sourceError)
-	}
-	s := h.slot(1)
-	if s.provider != "claude2" || s.sourceError == "" || s.fiveHour != nil || s.account != "" {
-		t.Fatalf("second = %+v", s)
+func TestHubWithoutAccountsSaysSo(t *testing.T) {
+	h := (&fakeHub{}).start(t)
+	accts, err := h.all()
+	if len(accts) != 0 || !strings.Contains(err, "No Claude account") {
+		t.Fatalf("accts %+v, err %q", accts, err)
 	}
 }
 
@@ -148,21 +150,36 @@ func TestHubFailureKeepsOldWindowsAndFlagsTheError(t *testing.T) {
 		usage: map[string]string{"a": usageBody(30, 40, "2026-11-01T12:00:00Z")},
 	}
 	h := f.start(t)
-	if h.slot(0).fiveHour == nil {
+	first := func() snapshot {
+		t.Helper()
+		accts, _ := h.all()
+		if len(accts) != 1 {
+			t.Fatalf("%d accounts", len(accts))
+		}
+		return accts[0]
+	}
+	if first().fiveHour == nil {
 		t.Fatal("no first sample")
 	}
 
 	delete(f.usage, "a") // Anthropic now refuses
 	h.last = time.Time{}
-	s := h.slot(0)
-	if s.fiveHour == nil || s.fiveHour.Utilization != 30 || !strings.Contains(s.sourceError, "HTTP 401") {
+	s := first()
+	if s.fiveHour == nil || s.fiveHour.Utilization != 30 || !strings.Contains(s.sourceError, "HTTP 401") || s.id != accountID("a@x.com") {
 		t.Fatalf("after a refusal: %+v", s)
 	}
 
 	f.usage["a"] = usageBody(31, 41, "2026-11-01T12:00:00Z")
 	h.last = time.Time{}
-	if s := h.slot(0); s.sourceError != "" || s.fiveHour.Utilization != 31 {
+	if s := first(); s.sourceError != "" || s.fiveHour.Utilization != 31 {
 		t.Fatalf("recovery: %+v", s)
+	}
+
+	// The hub itself going away keeps the account, flagged.
+	h.url = "http://127.0.0.1:1"
+	h.last = time.Time{}
+	if s := first(); s.fiveHour.Utilization != 31 || !strings.Contains(s.sourceError, "unreachable") {
+		t.Fatalf("hub down: %+v", s)
 	}
 }
 
@@ -172,21 +189,20 @@ func TestHubUnreachableAndBadKey(t *testing.T) {
 	if err := os.WriteFile(h.keyFile, []byte("CPA_MGMT_KEY=wrong\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	s := h.slot(0)
-	if !strings.Contains(s.sourceError, "HTTP 401") || strings.Contains(s.sourceError, "wrong") {
-		t.Errorf("bad key error = %q", s.sourceError)
+	if _, err := h.all(); !strings.Contains(err, "HTTP 401") || strings.Contains(err, "wrong") {
+		t.Errorf("bad key error = %q", err)
 	}
 
 	h.url = "http://127.0.0.1:1"
 	h.last = time.Time{}
-	if s := h.slot(1); !strings.Contains(s.sourceError, "unreachable") {
-		t.Errorf("unreachable error = %q", s.sourceError)
+	if _, err := h.all(); !strings.Contains(err, "unreachable") {
+		t.Errorf("unreachable error = %q", err)
 	}
 
 	os.Remove(h.keyFile)
 	h.last = time.Time{}
-	if s := h.slot(0); !strings.Contains(s.sourceError, "key file") {
-		t.Errorf("missing key error = %q", s.sourceError)
+	if _, err := h.all(); !strings.Contains(err, "key file") {
+		t.Errorf("missing key error = %q", err)
 	}
 }
 
@@ -230,7 +246,6 @@ func TestHubProvidersOverHTTP(t *testing.T) {
 	m := newTestMonitor(t)
 	m.hub = f.start(t)
 	m.poll()
-	m.pollHub()
 	srv := httptest.NewServer(newMux("", m))
 	defer srv.Close()
 

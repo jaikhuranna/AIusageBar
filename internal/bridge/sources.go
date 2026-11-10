@@ -249,6 +249,7 @@ func applyLine(line string, starts []time.Time, totals []float64, seen map[strin
 
 type snapshot struct {
 	provider, sourceError, account   string
+	id                               string // stable account id, see accountID
 	fiveHour, sevenDay               *limitWindow
 	cacheFetchedAt                   time.Time
 	costToday, costSession, costWeek float64
